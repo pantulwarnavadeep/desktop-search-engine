@@ -339,6 +339,7 @@ def log_to_file(db_path: Path) -> Path:
     from logging.handlers import RotatingFileHandler
 
     path = Path(db_path).with_name("watch.log")
+    path.parent.mkdir(parents=True, exist_ok=True)      # a fresh --db folder may not exist yet
     handler = RotatingFileHandler(path, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S"))
     root = logging.getLogger("deskfind")

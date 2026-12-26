@@ -54,7 +54,11 @@ Type: filesandordirs; Name: "{app}\_internal"
 
 [Icons]
 Name: "{autoprograms}\deskfind"; Filename: "{app}\deskfind-app.exe"; Comment: "Search your files (Alt+Space)"
-Name: "{autodesktop}\deskfind"; Filename: "{app}\deskfind-app.exe"; Tasks: desktopicon
+; the desktop shortcut is made in [Code]: Windows Security's Controlled folder access may block
+; writing to the Desktop, and that must not stop the install (it did in 0.1.0)
+
+[UninstallDelete]
+Type: files; Name: "{autodesktop}\deskfind.lnk"
 
 [Run]
 Filename: "{app}\deskfind-app.exe"; Description: "Start deskfind now"; Flags: nowait postinstall skipifsilent
@@ -124,10 +128,30 @@ begin
   Result := '';
 end;
 
+{ A blocked or failed desktop shortcut is not worth failing the install over. }
+procedure DesktopShortcut;
+begin
+  try
+    CreateShellLink(ExpandConstant('{autodesktop}\deskfind.lnk'), 'Search your files (Alt+Space)',
+                    ExpandConstant('{app}\deskfind-app.exe'), '', ExpandConstant('{app}'), '', 0, SW_SHOWNORMAL);
+  except
+    Log('desktop shortcut not created: ' + GetExceptionMessage);
+    if not WizardSilent then
+      MsgBox('deskfind is installed, but Windows did not let Setup put a shortcut on your Desktop.' + #13#10#13#10 +
+             'This usually means Windows Security''s "Controlled folder access" is on. Nothing else is affected: ' +
+             'open deskfind from the Start menu, or drag it from there onto your Desktop.', mbInformation, MB_OK);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
-    PathAdd(ExpandConstant('{app}'));
+  if CurStep = ssPostInstall then
+  begin
+    if WizardIsTaskSelected('addtopath') then
+      PathAdd(ExpandConstant('{app}'));
+    if WizardIsTaskSelected('desktopicon') then
+      DesktopShortcut;
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

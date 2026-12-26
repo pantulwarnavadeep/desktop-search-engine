@@ -269,7 +269,7 @@ deskfind/
   db.py            SQLite schema (roots, folders, files, events, chunks, FTS5, trigram names)
   demo.py          builds the sample student folder used in the demo and tests
 packaging/          build.py, PyInstaller recipe, Inno Setup script, app/CLI entry points
-tests/             92 tests; offline, about 20 s
+tests/             97 tests; offline, about 20 s
 ```
 
 ## Building the installer

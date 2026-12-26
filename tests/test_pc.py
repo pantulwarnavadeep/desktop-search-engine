@@ -287,3 +287,19 @@ def test_starts_without_a_console(tmp_path):
     root = str(Path(__file__).resolve().parents[1])
     run = subprocess.run([sys.executable, "-c", code], cwd=root, timeout=120)
     assert run.returncode == 0 and marker.read_text() == "True"
+
+
+def test_log_goes_into_a_new_index_folder(tmp_path):
+    """`--db <new folder>\\index.db` used to crash: the log was opened before the folder existed."""
+    import logging
+
+    from deskfind.watch import log_to_file
+
+    path = log_to_file(tmp_path / "not-yet" / "index.db")
+    logger = logging.getLogger("deskfind")
+    try:
+        assert path == tmp_path / "not-yet" / "watch.log" and path.parent.is_dir()
+    finally:
+        for handler in [h for h in logger.handlers if getattr(h, "baseFilename", None) == str(path)]:
+            logger.removeHandler(handler)
+            handler.close()

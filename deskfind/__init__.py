@@ -4,7 +4,7 @@
 import os as _os
 import sys as _sys
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 # Started hidden (pythonw at login, Start-Process) there is no console: sys.stdout and
 # sys.stderr are None, and anything that touches them crashes before it can be logged.

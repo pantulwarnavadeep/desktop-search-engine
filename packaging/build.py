@@ -125,7 +125,36 @@ def smoke_test(app_dir: Path) -> None:
         if app.returncode != 1 or (err.exists() and err.read_text(errors="replace").strip()):
             raise SystemExit(f"the tray app did not start cleanly (exit {app.returncode}):\n"
                              f"{err.read_text(errors='replace') if err.exists() else ''}")
-    print("   indexed demo files, found the lab manual and an OCR-only scan, tray app loads, bundled model used")
+        first_launch(app_dir, Path(tmp) / "never-used" / "index.db", env)
+    print("   indexed demo files, found the lab manual and an OCR-only scan, tray app loads, bundled model used,\n"
+          "   first launch on a PC that never ran deskfind works")
+
+
+def first_launch(app_dir: Path, db: Path, env: dict) -> None:
+    """Start the tray app like a new PC does: its index folder does not exist yet (v0.1.0 crashed here).
+
+    Drawn off-screen, so nothing appears on this desktop; then it is asked to quit."""
+    env = dict(env, QT_QPA_PLATFORM="offscreen")
+    tray = [str(app_dir / "deskfind-app.exe"), "--db", str(db), "tray"]
+    app = subprocess.Popen(tray + ["--background", "--delay", "0"], env=env)
+    log, err = db.with_name("watch.log"), db.with_name("watch.err")
+    deadline = time.time() + 60
+    while app.poll() is None and time.time() < deadline:
+        if log.exists() and "tray started" in log.read_text(errors="replace"):
+            break
+        time.sleep(0.5)
+    running = app.poll() is None
+    subprocess.run(tray + ["--quit"], env=env, timeout=60)
+    try:
+        code = app.wait(30)
+    except subprocess.TimeoutExpired:
+        app.kill()
+        code = "did not quit"
+    errors = err.read_text(errors="replace").strip() if err.exists() else ""
+    if not running or code != 0 or errors:
+        raise SystemExit(f"first launch on a new PC failed (exit {code}):\n{errors}\n"
+                         f"{log.read_text(errors='replace') if log.exists() else 'no log written'}")
+    print("   first launch with no index folder: started and quit cleanly")
 
 
 def main() -> int:
