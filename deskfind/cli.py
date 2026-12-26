@@ -214,18 +214,19 @@ def cmd_exclude(args) -> int:
 
 def cmd_ocr(args) -> int:
     """Transcribe handwritten scans with a local vision model (LM Studio / Ollama)."""
-    import time
+    from . import handwriting, ocr
 
-    from . import ocr
-
+    if args.action:
+        return cmd_ocr_auto(args)
     db = dbm.connect(args.db)
-    queue = db.execute("SELECT id, path, byte_hash FROM files WHERE status = 'handwritten' "
-                       "ORDER BY modified DESC").fetchall()
+    queue = handwriting.waiting(db, max_pages=args.pages)
     done = db.execute("SELECT COUNT(*) FROM files WHERE status IN ('ocr', 'transcript')").fetchone()[0]
-    print(f"Scanned PDFs already readable: {done}.  Handwritten scans waiting: {len(queue)}.")
+    pages = sum(s.pages_left for s in queue if s.pages is not None)
+    print(f"Scanned PDFs already readable: {done}.  Handwritten scans waiting: {len(queue)} ({pages} pages).")
     if args.list or not queue:
-        for _, path, _ in queue:
-            print(f"  {pretty(path)}")
+        for s in queue:
+            left = "?" if s.pages is None else f"{s.pages_left} page{'s' * (s.pages_left != 1)}"
+            print(f"  {pretty(s.path)}  ({left}{f', {s.pages_done} already read' if s.pages_done else ''})")
         return 0
     url = args.url or dbm.get_meta(db, "vision_url") or config.VISION_URL
     models = ocr.vision_models(url)
@@ -241,41 +242,96 @@ def cmd_ocr(args) -> int:
     dbm.set_meta(db, "vision_url", url)
     dbm.set_meta(db, "vision_model", model)
     db.commit()
-    print(f"Transcribing with {model} at {url} (nothing leaves this computer).\n")
+    print(f"Transcribing with {model} at {url} (nothing leaves this computer).")
+    print("Fewest pages first; every page is saved, so you can stop any time (Ctrl+C) and resume.\n")
     roots = dbm.roots(db)
-    have = dbm.transcripts(db)
-    done: list[str] = []
-    for n, (fid, path, byte_hash) in enumerate(queue[: args.limit], 1):
-        print(f"[{n}/{min(len(queue), args.limit)}] {pretty(path)}")
-        if byte_hash in have:                               # transcribed before (e.g. a copy)
-            done.append(path)
-            print("    already transcribed")
-            continue
-        started = time.time()
-        try:
-            text = ocr.transcribe_pdf(Path(path), url, model, args.pages,
-                                      progress=lambda k, total: print(f"\r    page {k}/{total}", end="", flush=True))
-        except ocr.LowMemory as err:
-            print(f"\n    Stopping: {err}. Close some apps (or unload other models) and run "
-                  "'deskfind ocr' again; finished files are kept.")
-            break
-        except Exception as err:
-            print(f"\n    failed: {err}")
-            continue
-        if not text.strip():
-            print("\n    no text found")
-            continue
-        dbm.save_transcript(db, byte_hash, f"vision:{model}", text)   # kept even if we stop now
-        db.commit()
-        have[byte_hash] = (model, text)
-        done.append(path)
-        print(f"\n    {len(text.split()):,} words in {time.time() - started:.0f}s")
-    if done:
+    line_open = False                                     # a "page k/n" line awaiting its newline
+
+    def say(msg: str) -> None:
+        nonlocal line_open
+        if line_open:
+            print()
+            line_open = False
+        if msg.startswith("["):                           # "[2/5] C:\\...\\file.pdf"
+            head, _, path = msg.partition("] ")
+            msg = f"{head}] {pretty(path)}"
+        print(msg, flush=True)
+
+    def progress(k: int, total: int) -> None:
+        nonlocal line_open
+        print(f"\r    page {k}/{total}", end="", flush=True)
+        line_open = True
+
+    result = handwriting.RunResult()
+    try:
+        result = handwriting.transcribe(db, queue[: args.limit], url, model, args.pages, say=say, progress=progress)
+    except KeyboardInterrupt:
+        result.stopped = "stopped by you"
+    if result.stopped:
+        hint = " Close some apps (or unload other models) and" if "memory" in result.stopped else ""
+        say(f"    Stopping: {result.stopped}.{hint} Run 'deskfind ocr' again to continue; pages already read are kept.")
+    if result.finished:
         # Index once at the end, so the embedding model is not loaded while the vision
         # model is still busy (both together need a lot of memory).
-        print(f"\nIndexing {len(done)} transcribed file(s)...", flush=True)
-        index_roots(db, roots, only=sorted({str(Path(p).parent) for p in done}), force=done)
+        print(f"\nIndexing {len(result.finished)} transcribed file(s)...", flush=True)
+        index_roots(db, roots, only=sorted({str(Path(p).parent) for p in result.finished}), force=result.finished)
         print("Done. These files are now searchable by what is written in them.")
+    return 0
+
+
+def cmd_ocr_auto(args) -> int:
+    """`deskfind ocr auto on [folders] | off | status`: transcribe while you are away."""
+    from . import autoocr, handwriting
+    from .watch import InstanceLock
+
+    words = [a.lower() for a in args.action]
+    if words[0] != "auto" or len(words) > 1 and words[1] not in ("on", "off", "status"):
+        print("Usage: deskfind ocr auto on [folders...] | off | status")
+        return 2
+    action = words[1] if len(words) > 1 else "status"
+    db = dbm.connect(args.db)
+    if action == "on":
+        known = known_folders()
+        scope = []
+        for f in args.action[2:] or ["desktop"]:
+            folder = known.get(f.lower(), f)
+            if len(folder) == 2 and folder[1] == ":":            # "A:" means the drive
+                folder += "\\"
+            path = str(Path(folder).expanduser().resolve())
+            if not Path(path).is_dir():
+                print(f"Not a folder: {f}")
+                return 1
+            scope.append(path)
+        autoocr.set_settings(db, True, list(dict.fromkeys(scope)))
+        db.commit()
+        print("Automatic handwriting OCR is on.")
+    elif action == "off":
+        autoocr.set_settings(db, False)
+        db.commit()
+        print("Automatic handwriting OCR is off (a run in progress stops after its current page).")
+    on, scope = autoocr.settings(db)
+    print(f"  Status:   {'on' if on else 'off'}")
+    print(f"  Folders:  {', '.join(pretty(s) for s in scope) or '-'}")
+    queue = handwriting.waiting(db, scope, config.VISION_MAX_PAGES)
+    pages = sum(s.pages_left for s in queue if s.pages is not None)
+    print(f"  Waiting:  {len(queue)} handwritten scan(s), {pages} page(s)")
+    print(f"  Runs when: no keyboard/mouse for {config.OCR_AUTO_IDLE_MINUTES} min, plugged in, nothing full "
+          f"screen, {config.OCR_AUTO_LOAD_GB:g} GB RAM free ({config.OCR_AUTO_RUN_GB:g} GB if the model is "
+          f"already loaded); pauses the moment you come back")
+    if on:
+        probes = autoocr.Probes()
+        plan = autoocr.make_plan(db, probes, autoocr.LmStudio(), idle_minutes=0)   # everything but idleness
+        idle, free = probes.idle_seconds(), probes.free_gb()
+        print(f"  Right now: {plan.blocker or 'ready once you leave the PC'}"
+              + (f"  (RAM free: {free:.1f} GB" if free is not None else "  (")
+              + (f", idle {idle / 60:.0f} min)" if idle is not None else ")"))
+    last = autoocr.last_run(db)
+    if last:
+        print(f"  Last run: {when(last['time'])}: {last['pages']} page(s), {last['finished']} file(s) "
+              f"finished; {last['ended']}")
+    if on and not InstanceLock(args.db).holder_pid():
+        print("  Note: the watcher is not running, and it is what does this. Start it with "
+              "'deskfind watch --background' or log in again (autostart).")
     return 0
 
 
@@ -468,7 +524,9 @@ def main(argv=None) -> int:
     p.add_argument("--remove", action="store_true")
     p.set_defaults(func=cmd_exclude)
 
-    p = sub.add_parser("ocr", help="read handwritten scans with a local vision model (LM Studio/Ollama)")
+    p = sub.add_parser("ocr", help="read handwritten scans with a local vision model; 'ocr auto on' does it while you're away")
+    p.add_argument("action", nargs="*", metavar="auto on [folders] | auto off | auto status",
+                   help="transcribe automatically while you are away from the PC (default folder: Desktop)")
     p.add_argument("--list", action="store_true", help="only list the scans waiting")
     p.add_argument("--url", help=f"OpenAI-compatible server (default {config.VISION_URL})")
     p.add_argument("--model", help="model id (default: the first one served)")

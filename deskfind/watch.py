@@ -14,6 +14,8 @@ Two processes keep it light enough to run all day:
                                             after a few idle minutes, which hands its
                                             ~1-2 GB back to Windows (unloading a model
                                             inside a process does not)
+With `deskfind ocr auto on` the watcher also transcribes handwritten scans while you are
+away from the PC (autoocr.py).
 """
 from __future__ import annotations
 
@@ -286,6 +288,10 @@ class Watcher:
         self._excluded = [norm(e) for e in dbm.excludes(db)]
         db.close()
         collector = _Collector(self._ignored)
+        from .autoocr import AutoOcr
+
+        # Handwritten scans read while you were away get indexed like any other change.
+        self.auto = AutoOcr(self.db_path, on_finished=lambda paths: [collector.mark(p, False) for p in paths])
         try:
             self._start_observer(roots, collector)
             log.info("watching %s", ", ".join(roots))
@@ -300,7 +306,9 @@ class Watcher:
                     self._index()
                     last_full = time.time()
                 self.worker.close_if_idle(self.idle)
+                self.auto.tick()                         # idle-time handwriting OCR, if turned on
         finally:
+            self.auto.stop()
             if self.observer:
                 self.observer.stop()
                 self.observer.join(timeout=5)

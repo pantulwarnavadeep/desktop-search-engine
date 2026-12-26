@@ -99,7 +99,17 @@ python -m deskfind ocr --list                            # what is waiting
 python -m deskfind ocr                                   # transcribe them (about 20 s a page on a laptop GPU)
 ```
 
-Ollama works too: `deskfind ocr --url http://localhost:11434/v1`. Transcripts are stored by the file's content hash, so a moved, renamed or copied scan is never transcribed twice.
+Ollama works too: `deskfind ocr --url http://localhost:11434/v1`. Transcripts are stored by the file's content hash, so a moved, renamed or copied scan is never transcribed twice. Every page is saved as soon as it is read, so a run that stops (Ctrl+C, low memory) resumes at the next page, and files with the fewest pages go first.
+
+**Or let the watcher do it while you are away.** The vision model needs about 5 GB of RAM, too much to hold while you work, so, like the Windows Search indexer, this backs off while you use the PC:
+
+```powershell
+python -m deskfind ocr auto on desktop A:     # folders to cover (default: Desktop)
+python -m deskfind ocr auto status            # what is waiting, and why it is or isn't running
+python -m deskfind ocr auto off
+```
+
+It starts only after 10 minutes with no keyboard or mouse input, on mains power, with no full-screen app, game or presentation, and with 5 GB of RAM free (1.5 GB if the model is already loaded). It then loads the model in LM Studio (`lms load`), reads one page at a time, and stops before the next page the moment you touch the PC, RAM drops below 1 GB or you unplug. It unloads whatever it loaded, even after a crash (recorded in the index and cleaned up at the next start), and the watcher indexes the finished files. Measured here: loading the model took free RAM from 3.5 GB to 0.8 GB, which is why the start threshold is 5 GB. With a browser and the usual apps open on a 16 GB laptop it may simply not start; `ocr auto status` says so.
 
 | Engine on the author's scans | Printed textbook page | Handwritten notes (3 pages) |
 |---|---|---|
@@ -216,13 +226,15 @@ deskfind/
   indexer.py       whole-PC scan, folder tree, move/rename detection, tiers, embeddings
   watch.py         live updates: watcher + on-demand worker process, lock, start at login
   ocr.py           scanned PDFs: Windows OCR (printed) and a local vision model (handwriting)
+  handwriting.py   the handwriting queue: fewest pages first, every page saved, resumable
+  autoocr.py       idle-time handwriting OCR in the watcher; loads/unloads the model in LM Studio
   places.py        real Desktop/Downloads/... locations, local drives, pretty paths
   extract.py       pdf, docx, pptx, xlsx, ipynb, html, code and text
   features.py      hashes, MinHash, file cards, chunks, copy-name normalisation
   embedder.py      MiniLM (sentence-transformers) or an offline hashing embedder
   db.py            SQLite schema (roots, folders, files, events, chunks, FTS5, trigram names)
   demo.py          builds the sample student folder used in the demo and tests
-tests/             64 tests; offline, about 15 s
+tests/             79 tests; offline, about 15 s
 ```
 
 ## Tests
@@ -232,7 +244,7 @@ pip install pytest
 python -m pytest -q
 ```
 
-The tests build the demo folder in a temp directory and index it with the offline hashing embedder, so they need no model download. They cover date parsing, follow-up commands, "last lab manual in Nov", all copy groups, incremental re-indexing, unplugged drives and OneDrive placeholders. They also cover the folder tree, moves and renames, "added" time, folder-scoped questions, secrets, bulk and program folders, exclusions, and a live watcher picking up a new file.
+The tests build the demo folder in a temp directory and index it with the offline hashing embedder, so they need no model download. They cover date parsing, follow-up commands, "last lab manual in Nov", all copy groups, incremental re-indexing, unplugged drives and OneDrive placeholders. They also cover the folder tree, moves and renames, "added" time, folder-scoped questions, secrets, bulk and program folders, exclusions, a live watcher picking up a new file, scanned-PDF OCR, and handwriting runs that resume page by page and pause when you come back.
 
 ## Measured performance (CPU-only laptop, i.e. no CUDA build of PyTorch)
 
@@ -251,7 +263,7 @@ Whole PC, two drives: 62,545 files in 2,834 folders, of which 6,537 documents we
 
 ## Limitations and next steps
 
-- Photos and screenshots (`.png`, `.jpg`) are not OCR'd yet, only scanned PDFs. Handwriting needs `deskfind ocr` to be run with a local vision model; the watcher doesn't do it on its own.
+- Photos and screenshots (`.png`, `.jpg`) are not OCR'd yet, only scanned PDFs. Handwriting needs a local vision model: run `deskfind ocr`, or turn on `deskfind ocr auto` and leave the PC idle with enough free RAM.
 - Dates are file-system dates. Files from WhatsApp or Google Drive get the download time as their "saved" date.
 - Thresholds were tuned on the demo folder. Build a set of about 20 real queries with known answers and tune against it.
 - All vectors are held in memory (about 100 MB for 50,000 files). Beyond a few hundred thousand files: `MinHashLSH` and an HNSW index (FAISS or sqlite-vec).

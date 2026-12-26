@@ -67,6 +67,16 @@ CREATE TABLE IF NOT EXISTS transcripts (
     text      TEXT NOT NULL,
     created   REAL NOT NULL
 );
+-- Pages of a transcription still in progress: a run that stops (you came back, low
+-- memory) resumes at the next page. Cleared once the whole file is in `transcripts`.
+CREATE TABLE IF NOT EXISTS transcript_pages (
+    byte_hash TEXT NOT NULL,
+    page      INTEGER NOT NULL,
+    method    TEXT NOT NULL,
+    text      TEXT NOT NULL,
+    created   REAL NOT NULL,
+    PRIMARY KEY (byte_hash, page)
+);
 
 CREATE TABLE IF NOT EXISTS events (
     id        INTEGER PRIMARY KEY,
@@ -110,7 +120,7 @@ def connect(path: Path) -> sqlite3.Connection:
     return db
 
 
-_KEEP_META = ("excludes", "vision_url", "vision_model")
+_KEEP_META = ("excludes", "vision_url", "vision_model", "ocr_auto", "ocr_auto_scope", "ocr_auto_owned")
 
 
 def _migrate(db) -> None:
@@ -289,6 +299,21 @@ def transcripts(db) -> dict[str, tuple[str, str]]:
 def save_transcript(db, byte_hash: str, method: str, text: str) -> None:
     db.execute("INSERT OR REPLACE INTO transcripts (byte_hash, method, text, created) VALUES (?, ?, ?, ?)",
                (byte_hash, method, text, time.time()))
+
+
+def transcript_pages(db, byte_hash: str) -> dict[int, str]:
+    return dict(db.execute("SELECT page, text FROM transcript_pages WHERE byte_hash = ?", (byte_hash,)))
+
+
+def save_transcript_page(db, byte_hash: str, page: int, method: str, text: str) -> None:
+    db.execute("INSERT OR REPLACE INTO transcript_pages (byte_hash, page, method, text, created) "
+               "VALUES (?, ?, ?, ?, ?)", (byte_hash, page, method, text, time.time()))
+
+
+def finish_transcript(db, byte_hash: str, method: str, text: str) -> None:
+    """The whole file is done: keep one transcript, drop the per-page pieces."""
+    save_transcript(db, byte_hash, method, text)
+    db.execute("DELETE FROM transcript_pages WHERE byte_hash = ?", (byte_hash,))
 
 
 def add_event(db, action: str, path: str, file_id: int | None = None, old_path: str | None = None,

@@ -95,6 +95,15 @@ MAX_PDF_PAGES = 300
 OCR_MAX_PAGES = 100                     # scanned pages read with Windows OCR per PDF
 VISION_URL = "http://localhost:1234/v1" # LM Studio's server; Ollama: http://localhost:11434/v1
 VISION_MAX_PAGES = 60                   # handwritten pages transcribed per PDF by `deskfind ocr`
+VISION_LOAD_ARGS = ["--gpu", "max", "-c", "4096", "--parallel", "1"]   # lms load: least system RAM
+
+# --- Automatic handwriting OCR (`deskfind ocr auto on`) ------------------------
+# The watcher transcribes handwritten scans only while you are away from the PC.
+OCR_AUTO_IDLE_MINUTES = 10              # no keyboard/mouse input for this long
+OCR_AUTO_LOAD_GB = 5.0                  # free RAM before loading the model: loading it took 3.5 -> 0.8 GB here
+OCR_AUTO_RUN_GB = 1.5                   # free RAM needed when the model is already loaded
+OCR_AUTO_MIN_GB = 1.0                   # stop (and unload) below this
+OCR_AUTO_CHECK_SECONDS = 60             # how often the watcher looks at those conditions
 CARD_HEAD_WORDS = 15                   # title-sized opening; more text drowns the identity
 CHUNK_WORDS = 160                      # MiniLM reads ~256 tokens; 160 words fits
 MAX_CHUNKS = 16                        # chunks embedded per file

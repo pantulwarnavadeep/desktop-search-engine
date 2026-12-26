@@ -10,7 +10,8 @@ Two engines, both offline, chosen by what the page is:
                    mostly not real words are not indexed as text. They are queued, and
                    `deskfind ocr` transcribes them with a local vision model behind an
                    OpenAI-compatible server (LM Studio or Ollama), about 20 s a page on a
-                   laptop GPU. Nothing leaves the computer.
+                   laptop GPU. Nothing leaves the computer. `deskfind ocr auto on` lets
+                   the watcher do this while you are away (autoocr.py).
 
 Measured on the author's scans: printed pages give 67-93% dictionary words and
 handwritten notes 0-45%, so the 60% cut-off separates them cleanly.
@@ -177,7 +178,11 @@ def vision_page(page, url: str, model: str, timeout: float = 300) -> str:
         return json.load(r)["choices"][0]["message"]["content"].strip()
 
 
-class LowMemory(RuntimeError):
+class Paused(RuntimeError):
+    """Transcription stopped on purpose; pages already read are kept."""
+
+
+class LowMemory(Paused):
     pass
 
 
@@ -190,19 +195,39 @@ def free_memory_gb() -> float | None:
         return None
 
 
-def transcribe_pdf(path: Path, url: str, model: str, max_pages: int, progress=None,
-                   min_free_gb: float = 1.0) -> str:
-    """Handwriting transcript of a PDF's image pages (the text layer is kept separately)."""
+def image_pages(path: Path, max_pages: int) -> list[int]:
+    """Page numbers that are pictures (no text layer), the ones a vision model has to read."""
     import pymupdf
 
-    out = []
+    with pymupdf.open(path) as doc:
+        return [i for i, p in enumerate(doc) if needs_ocr(p)][:max_pages]
+
+
+def transcribe_pdf(path: Path, url: str, model: str, max_pages: int, progress=None,
+                   min_free_gb: float = 1.0, done: dict[int, str] | None = None,
+                   on_page=None, should_stop=None) -> str:
+    """Handwriting transcript of a PDF's image pages (the text layer is kept separately).
+
+    `done` holds pages read by an earlier, interrupted run: they are skipped. Each new
+    page is handed to `on_page(page, text)` as soon as it is read, so stopping loses
+    nothing. `should_stop()` returning a reason pauses before the next page.
+    """
+    import pymupdf
+
+    done = dict(done or {})
     with pymupdf.open(path) as doc:
         pages = [i for i, p in enumerate(doc) if needs_ocr(p)][:max_pages]
         for k, i in enumerate(pages, 1):
-            free = free_memory_gb()
-            if free is not None and free < min_free_gb:
-                raise LowMemory(f"only {free:.1f} GB of memory free")
-            out.append(vision_page(doc[i], url, model))
+            if i not in done:
+                reason = should_stop() if should_stop else None
+                if reason:
+                    raise Paused(reason)
+                free = free_memory_gb()
+                if free is not None and free < min_free_gb:
+                    raise LowMemory(f"only {free:.1f} GB of memory free")
+                done[i] = vision_page(doc[i], url, model)
+                if on_page:
+                    on_page(i, done[i])
             if progress:
                 progress(k, len(pages))
-    return "\n\n".join(out)
+    return "\n\n".join(done[i] for i in pages if done.get(i, "").strip())
