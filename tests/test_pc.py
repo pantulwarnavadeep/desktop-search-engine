@@ -273,3 +273,17 @@ def test_folder_rename_moves_its_files(pc):
 def test_type_words_inside_a_topic(text, topic, type_label):
     pq = parse_query(text, datetime(2026, 12, 26, 15))
     assert (pq.topic, pq.type_label) == (topic, type_label)
+
+
+def test_starts_without_a_console(tmp_path):
+    """pythonw at login has no stdout/stderr: importing deskfind used to crash there, silently."""
+    import subprocess
+    import sys
+
+    marker = tmp_path / "ok.txt"
+    code = ("import sys; sys.stdout = sys.stderr = None; "
+            "from deskfind.cli import main; from deskfind import NO_CONSOLE; "
+            f"open({str(marker)!r}, 'w').write(str(NO_CONSOLE))")
+    root = str(Path(__file__).resolve().parents[1])
+    run = subprocess.run([sys.executable, "-c", code], cwd=root, timeout=120)
+    assert run.returncode == 0 and marker.read_text() == "True"

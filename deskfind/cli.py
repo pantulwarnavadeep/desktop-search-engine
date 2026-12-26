@@ -9,7 +9,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from . import config, db as dbm
+from . import NO_CONSOLE, config, db as dbm
 from .db import norm
 from .indexer import _under, index_roots
 from .places import fixed_drives, known_folders, pretty
@@ -357,7 +357,7 @@ def cmd_watch(args) -> int:
     if args.background:
         # pythonw has no console: whatever happens must end up in the log, or it is invisible.
         log_path = log_to_file(args.db)
-        if sys.stderr is None:                # tracebacks, also from threads, go to watch.err
+        if NO_CONSOLE:                        # tracebacks, also from threads, go to watch.err
             sys.stderr = open(log_path.with_name("watch.err"), "a", encoding="utf-8", buffering=1)
         log.info("starting in the background (pid %s); first scan in %.0f s", os.getpid(), args.delay)
     pid = InstanceLock(args.db).holder_pid()
