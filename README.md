@@ -138,8 +138,21 @@ python -m deskfind tray                  # or: tray --hotkey ctrl+shift+f (remem
 | Ctrl+S | find copies and versions of it (grouped) |
 | Right-click | open, show in folder, find similar, copy path |
 | Esc, or click elsewhere | hide |
+| Drag the edge or the text lines | move the box; it opens there next time, also after a restart |
+| Double-click the edge | put it back in the middle |
+| Ctrl+M, or the microphone in the box | speak instead of typing (see below) |
 
 If Alt+Space is taken by another app, it uses Ctrl+Shift+Space and says so. Starting it a second time just opens the first one's box. Measured with a 62,539-file index: ready 3 s after start, 304 MB; the first search takes 0.38 s (it loads the model), later ones about 150 ms. The model is unloaded after 10 idle minutes (460 MB back to 315 MB) and reloads in 0.3 s. The window follows Windows' light or dark mode.
+
+**Speak instead of typing.** Click the microphone at the right of the box (or press Ctrl+M) and say what you want, e.g. *"find the last lab manual I saved in November"*. It stops listening when you pause (or click the mic again), writes down what you said and searches. Follow-ups work by voice too: *"similar to two"* becomes `similar to 2`, *"open the second one"* becomes `open 2`. The words are worked out on this PC by [Whisper](https://github.com/openai/whisper) base on ONNX Runtime (8-bit, about 100 MB, 0.3 s per question here); no sound leaves the PC. The installed app includes the model; from source, run `python -m deskfind voice convert` once (it converts the copy in your Hugging Face cache, or use `voice download`).
+
+```powershell
+python -m deskfind voice status          # model, language, which microphone
+python -m deskfind voice listen          # try the microphone: prints what it heard
+python -m deskfind voice language hi     # en (default), hi, te, ta, ... or auto
+```
+
+If it only ever hears silence, Windows is blocking the microphone: Settings > Privacy & security > Microphone > *Let desktop apps access your microphone*.
 
 **Start at login** (per user, no admin):
 
@@ -259,6 +272,7 @@ deskfind/
   indexer.py       whole-PC scan, folder tree, move/rename detection, tiers, embeddings
   watch.py         live updates: watcher + on-demand worker process, lock, start at login
   tray.py          the desktop app: tray icon, Alt+Space search box, watcher in the same process
+  voice.py         speaking instead of typing: microphone, Whisper on ONNX Runtime, spoken follow-ups
   ocr.py           scanned PDFs: Windows OCR (printed) and a local vision model (handwriting)
   handwriting.py   the handwriting queue: fewest pages first, every page saved, resumable
   autoocr.py       idle-time handwriting OCR in the watcher; loads/unloads the model in LM Studio
@@ -269,7 +283,7 @@ deskfind/
   db.py            SQLite schema (roots, folders, files, events, chunks, FTS5, trigram names)
   demo.py          builds the sample student folder used in the demo and tests
 packaging/          build.py, PyInstaller recipe, Inno Setup script, app/CLI entry points
-tests/             97 tests; offline, about 20 s
+tests/             130 tests; offline, about 20 s
 ```
 
 ## Building the installer
@@ -280,7 +294,7 @@ python packaging/build.py                           # -> dist/deskfind-setup-<ve
 python packaging/build.py --no-installer            # only the portable dist/deskfind folder
 ```
 
-`build.py` paints the icon, bundles the tray app (`deskfind-app.exe`, no console) and the CLI (`deskfind.exe`) in one folder with the ONNX model, leaves out what the app never loads (PyTorch, the Hugging Face client, Jupyter, pymupdf's layout models, Qt's software OpenGL), then smoke-tests the built exe on the demo files: it must index them with the bundled model, find the November lab manual, read a scan through Windows OCR and start the tray app. Only then does Inno Setup (`packaging/deskfind.iss`) make the installer.
+`build.py` paints the icon, bundles the tray app (`deskfind-app.exe`, no console) and the CLI (`deskfind.exe`) in one folder with the ONNX search and speech models, leaves out what the app never loads (PyTorch, the Hugging Face client, Jupyter, pymupdf's layout models, Qt's software OpenGL), then smoke-tests the built exe on the demo files: it must index them with the bundled model, find the November lab manual, read a scan through Windows OCR, understand the same question spoken by Windows' offline voice, and start the tray app (also on a PC where deskfind never ran). Only then does Inno Setup (`packaging/deskfind.iss`) make the installer.
 
 ## Tests
 
@@ -289,7 +303,7 @@ pip install pytest
 python -m pytest -q
 ```
 
-The tests build the demo folder in a temp directory and index it with the offline hashing embedder, so they need no model download. They cover date parsing, follow-up commands, "last lab manual in Nov", all copy groups, incremental re-indexing, unplugged drives and OneDrive placeholders. They also cover the folder tree, moves and renames, "added" time, folder-scoped questions, secrets, bulk and program folders, exclusions, a live watcher picking up a new file, scanned-PDF OCR, and handwriting runs that resume page by page and pause when you come back.
+The tests build the demo folder in a temp directory and index it with the offline hashing embedder, so they need no model download. They cover date parsing, follow-up commands, "last lab manual in Nov", all copy groups, incremental re-indexing, unplugged drives and OneDrive placeholders. They also cover the folder tree, moves and renames, "added" time, folder-scoped questions, secrets, bulk and program folders, exclusions, a live watcher picking up a new file, scanned-PDF OCR, and handwriting runs that resume page by page and pause when you come back. Voice tests feed recorded sound (never the real microphone): when listening stops, spoken follow-ups, Whisper's features against its own feature extractor, and real transcription of Windows' offline voice.
 
 ## Measured performance (CPU-only laptop)
 

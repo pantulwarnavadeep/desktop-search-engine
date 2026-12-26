@@ -15,8 +15,9 @@ ROOT = HERE.parent
 MODEL = Path(os.environ["DESKFIND_BUNDLE_MODEL"])
 ICON = os.environ.get("DESKFIND_ICON")
 MODEL_NAME = "sentence-transformers--all-MiniLM-L6-v2"
+VOICE = Path(os.environ["DESKFIND_BUNDLE_VOICE"])          # Whisper base on ONNX (deskfind voice convert)
 
-hidden = collect_submodules("deskfind") + collect_submodules("winrt")
+hidden = collect_submodules("deskfind") + collect_submodules("winrt") + ["pyaudio"]
 # In the shared global site-packages but never used by the app (it runs the model on ONNX Runtime).
 excludes = ["torch", "torchvision", "torchaudio", "transformers", "sentence_transformers", "tensorflow", "keras",
             "jax", "sklearn", "pandas", "matplotlib", "IPython", "jupyter", "notebook", "nbformat", "librosa",
@@ -37,6 +38,7 @@ excludes = ["torch", "torchvision", "torchaudio", "transformers", "sentence_tran
 datas = [(str(MODEL / "model.onnx"), f"models/{MODEL_NAME}"),
          (str(MODEL / "tokenizer.json"), f"models/{MODEL_NAME}"),
          (str(ROOT / "LICENSE"), ".")]
+datas += [(str(f), f"models/{VOICE.name}") for f in sorted(VOICE.iterdir()) if f.is_file()]
 
 
 def analyse(script):

@@ -26,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
@@ -146,6 +146,113 @@ class Engine(QObject):
             self._pool.shutdown(wait=False, cancel_futures=True)
 
 
+# --- speaking instead of typing ------------------------------------------------------------------
+class Listener(QObject):
+    """Microphone -> text on a worker thread (deskfind.voice); answers come back as signals.
+
+    start() listens until you pause; finish() (the mic again, or Ctrl+M) stops early and still
+    writes down what was said; cancel() (Esc, hiding the box) throws it away."""
+
+    state = Signal(str)                  # "listening", "thinking", "idle"
+    heard = Signal(str)                  # the query, tidied
+    failed = Signal(str)                 # what went wrong, in words for the user
+
+    def __init__(self, language: str = "en", microphone_factory=None, transcriber=None):
+        super().__init__()
+        self.language = language
+        self._microphone_factory = microphone_factory
+        self._transcriber = transcriber
+        self._stop = threading.Event()
+        self._cancelled = False
+        self._thread: threading.Thread | None = None
+
+    @property
+    def busy(self) -> bool:
+        return bool(self._thread and self._thread.is_alive())
+
+    def transcriber(self):
+        if self._transcriber is None:
+            from .voice import Transcriber
+
+            self._transcriber = Transcriber(self.language)
+        return self._transcriber
+
+    def start(self) -> None:
+        if self.busy:
+            return
+        self._stop.clear()
+        self._cancelled = False
+        self._thread = threading.Thread(target=self._run, name="deskfind-voice", daemon=True)
+        self._thread.start()
+
+    def finish(self) -> None:
+        self._stop.set()
+
+    def cancel(self) -> None:
+        if self.busy:
+            self._cancelled = True
+            self._stop.set()
+
+    def toggle(self) -> None:
+        self.finish() if self.busy else self.start()
+
+    def _run(self) -> None:
+        from . import voice
+
+        try:
+            mic = self._microphone_factory() if self._microphone_factory else voice.Microphone()
+            self.state.emit("listening")
+            audio, ep = mic.record(self._stop)
+            if self._cancelled:
+                return
+            heard = None
+            if ep.heard_speech:
+                self.state.emit("thinking")
+                heard = self.transcriber().transcribe(audio)
+                log.info("heard %r in %.2f s (no speech %.0f%%)", heard.text, heard.seconds, heard.no_speech * 100)
+            if self._cancelled:
+                return
+            problem = voice.explain(ep, heard)
+            if problem:
+                self.failed.emit(problem)
+            else:
+                self.heard.emit(voice.tidy(heard.text))
+        except voice.VoiceUnavailable as err:
+            self.failed.emit(str(err))
+        except Exception as err:                                  # a broken audio driver, say
+            log.exception("voice input failed")
+            self.failed.emit(f"Voice input failed: {err}")
+        finally:
+            self.state.emit("idle")
+
+    def release_if_idle(self, minutes: float = MODEL_IDLE_MINUTES) -> None:
+        t = self._transcriber
+        if t is not None and getattr(t, "loaded", False) and not self.busy and time.time() - t.last_used > minutes * 60:
+            t.release()
+            log.info("speech model unloaded after %d idle minutes", minutes)
+
+
+def mic_icon(color: str, size: int = 20) -> QIcon:
+    """A small microphone, painted (no image files to ship)."""
+    pix = QPixmap(size * 2, size * 2)                             # drawn at 2x: sharp on high-DPI screens
+    pix.setDevicePixelRatio(2)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor(color), size * 0.09)
+    pen.setCapStyle(Qt.RoundCap)
+    p.setPen(pen)
+    p.setBrush(QColor(color))
+    w = size * 0.3
+    p.drawRoundedRect(int((size - w) / 2), int(size * 0.1), int(w), int(size * 0.5), w / 2, w / 2)   # capsule
+    p.setBrush(Qt.NoBrush)
+    p.drawArc(int(size * 0.24), int(size * 0.2), int(size * 0.52), int(size * 0.52), 200 * 16, 140 * 16)
+    p.drawLine(int(size / 2), int(size * 0.72), int(size / 2), int(size * 0.88))                     # stand
+    p.drawLine(int(size * 0.36), int(size * 0.88), int(size * 0.64), int(size * 0.88))
+    p.end()
+    return QIcon(pix)
+
+
 # --- the search window -------------------------------------------------------------------------
 def _when(ts: float | None) -> str:
     return datetime.fromtimestamp(ts).strftime("%d %b %Y") if ts else ""
@@ -190,12 +297,21 @@ def stylesheet(dark: bool) -> str:
 
 
 class SearchWindow(QWidget):
-    """A Spotlight-style box: type, Enter to search, Enter again to open."""
+    """A Spotlight-style box: type, Enter to search, Enter again to open.
 
-    def __init__(self, engine: Engine, hotkey: str = DEFAULT_HOTKEY):
+    Drag it by its edge or its text lines to move it; it opens there next time (also after a
+    restart). Double-click the edge to put it back in the middle."""
+
+    def __init__(self, engine: Engine, hotkey: str = DEFAULT_HOTKEY, settings_path: Path | None = None,
+                 listener: Listener | None = None):
         super().__init__(None, Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint)
         self.engine = engine
         self.hotkey = hotkey
+        path = settings_path or Path(engine.db_path).with_name("tray.ini")
+        self.settings = QSettings(str(path), QSettings.IniFormat)   # a file: never waits on the index
+        self._spot = None                                           # top-left the box is kept at
+        self._drag = None                                           # cursor offset while dragging
+        self._moved = False
         self._pending = None
         self._last_text = None
         self._hide_after = False
@@ -205,6 +321,7 @@ class SearchWindow(QWidget):
         self.setStyleSheet(css)
 
         panel = QFrame(self, objectName="panel")
+        panel.setCursor(Qt.SizeAllCursor)                         # the edge and text lines move the box
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(panel)
@@ -214,6 +331,15 @@ class SearchWindow(QWidget):
         self.input = QLineEdit(placeholderText="Ask for a file, e.g. last lab manual I saved in nov")
         self.input.returnPressed.connect(self._enter)
         self.input.installEventFilter(self)
+        self.listener = listener or Listener()
+        self.voice_state = "idle"
+        self._voice_note = False                                  # the footer shows a voice message
+        self.mic = self.input.addAction(mic_icon(self.colors["dim"]), QLineEdit.TrailingPosition)
+        self.mic.setToolTip("Speak instead of typing (Ctrl+M)")
+        self.mic.triggered.connect(self.listen)
+        self.listener.state.connect(self._voice_state, Qt.QueuedConnection)
+        self.listener.heard.connect(self._voice_heard, Qt.QueuedConnection)
+        self.listener.failed.connect(self._voice_failed, Qt.QueuedConnection)
         self.info = QLabel(wordWrap=True)
         self.info.setTextFormat(Qt.RichText)
         self.info.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)   # never soak up spare height
@@ -224,14 +350,17 @@ class SearchWindow(QWidget):
         self.list.installEventFilter(self)
         self.list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._menu)
-        self.footer = QLabel(textFormat=Qt.RichText)
+        self.footer = QLabel(textFormat=Qt.RichText, wordWrap=True)   # a long status wraps, never widens the box
         self.footer.setStyleSheet("font-size: 11px;")
         for w in (self.input, self.info, self.list, self.footer):
             box.addWidget(w)
+        for label in (self.info, self.footer):                    # a press there reaches the window: drag
+            label.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.list.hide()
         self.info.hide()
         self._base = "Loading the index..."
         self.set_status(self._base)
+        self.setFixedWidth(760)                                   # long text wraps or is cut; the box stays put
         self.resize(760, 120)
         # Queued: an answer is handled after ask() has returned and recorded which request it is.
         engine.replied.connect(self._show_reply, Qt.QueuedConnection)
@@ -249,10 +378,74 @@ class SearchWindow(QWidget):
             except Exception:
                 pass
 
-    def summon(self) -> None:
+    def saved_spot(self) -> QPoint | None:
+        """Where the user last dragged the box, if that place is still on a screen."""
+        try:
+            x, y = (int(v) for v in str(self.settings.value("window/pos", "")).split(","))
+        except ValueError:
+            return None
+        spot = QPoint(x, y)
+        return spot if QGuiApplication.screenAt(spot + QPoint(40, 20)) else None   # monitor unplugged?
+
+    def default_spot(self) -> QPoint:
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         area = screen.availableGeometry()
-        self.move(area.x() + (area.width() - self.width()) // 2, area.y() + area.height() // 5)
+        return QPoint(area.x() + (area.width() - self.width()) // 2, area.y() + area.height() // 5)
+
+    def _place(self) -> None:
+        """Go to the chosen spot, nudged so the whole box (results too) stays on its screen."""
+        spot = self._spot or self.default_spot()
+        screen = QGuiApplication.screenAt(spot + QPoint(40, 20)) or QGuiApplication.primaryScreen()
+        area = screen.availableGeometry()
+        x = max(area.left(), min(spot.x(), area.right() + 1 - self.width()))
+        y = max(area.top(), min(spot.y(), area.bottom() + 1 - self.height()))
+        self.move(x, y)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._drag = event.globalPosition().toPoint() - self.pos()
+            self._moved = False
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag)
+            self._moved = True
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._drag is not None and event.button() == Qt.LeftButton:
+            self._drag = None
+            if not self._moved:                                   # a plain click: nothing to remember
+                event.accept()
+                return
+            self._spot = self.pos()
+            self._place()                                         # dropped half off-screen: pull it back
+            self._spot = self.pos()
+            self.settings.setValue("window/pos", f"{self._spot.x()},{self._spot.y()}")
+            self.settings.sync()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:                       # back to the middle, and forget the spot
+            self._drag = None
+            self.settings.remove("window/pos")
+            self.settings.sync()
+            self._spot = None
+            self._place()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def summon(self) -> None:
+        self._spot = self.saved_spot()
+        self._place()
         self.show()
         self.raise_()
         self.activateWindow()
@@ -293,6 +486,9 @@ class SearchWindow(QWidget):
         key, mods = event.key(), event.modifiers()
         if key == Qt.Key_Escape:
             self.hide()
+            return True
+        if key == Qt.Key_M and mods & Qt.ControlModifier:
+            self.listen()
             return True
         if key in (Qt.Key_Return, Qt.Key_Enter) and mods & Qt.ControlModifier:
             self.act("reveal")
@@ -365,7 +561,45 @@ class SearchWindow(QWidget):
     # -- showing answers --------------------------------------------------------------
     def set_status(self, text: str) -> None:
         self.footer.setText(f"{html.escape(text)} &nbsp;·&nbsp; Enter open &nbsp;·&nbsp; Ctrl+Enter show in folder"
-                            f" &nbsp;·&nbsp; Ctrl+S similar &nbsp;·&nbsp; Esc close")
+                            f" &nbsp;·&nbsp; Ctrl+S similar &nbsp;·&nbsp; Ctrl+M speak &nbsp;·&nbsp; Esc close")
+
+    # -- speaking ---------------------------------------------------------------------
+    def listen(self) -> None:
+        """The mic button / Ctrl+M: start listening, or finish if already listening."""
+        self.listener.toggle()
+
+    def _voice_state(self, state: str) -> None:
+        self.voice_state = state
+        listening = state == "listening"
+        self.mic.setIcon(mic_icon("#e5484d" if listening else self.colors["dim"]))
+        self.input.setPlaceholderText("Listening... speak now" if listening
+                                      else "Ask for a file, e.g. last lab manual I saved in nov")
+        if listening:
+            self.input.clear()
+            self.set_status("Listening: pause when you're done, or click the mic")
+            self._voice_note = True
+        elif state == "thinking":
+            self.set_status("Writing down what you said...")
+            self._voice_note = True
+        elif self._voice_note:                                    # but leave "Searching..." alone
+            self.set_status(self._base)
+            self._voice_note = False
+
+    def _voice_heard(self, text: str) -> None:
+        self._voice_note = False
+        self.input.setText(text)
+        self.search(text)
+
+    def _voice_failed(self, message: str) -> None:
+        self.list.clear()
+        self.list.hide()
+        self.info.setText(html.escape(message, quote=False))
+        self.info.show()
+        self._fit()
+
+    def hideEvent(self, event) -> None:
+        self.listener.cancel()                                    # never keep listening out of sight
+        super().hideEvent(event)
 
     def _set_base(self, text: str) -> None:
         self._base = text                                         # e.g. "62,545 files indexed"
@@ -492,7 +726,10 @@ class SearchWindow(QWidget):
         for layout in (self._box, self.layout()):                 # recompute, or the old minimum height sticks
             layout.invalidate()
             layout.activate()
-        self.resize(760, self.sizeHint().height())
+        layout = self.layout()                                    # wrapped labels: height for this width
+        self.resize(760, layout.heightForWidth(760) if layout.hasHeightForWidth() else self.sizeHint().height())
+        if self.isVisible():
+            self._place()                                         # taller now: may need to move up
 
 
 # --- first run: what to index --------------------------------------------------------------------
@@ -663,7 +900,8 @@ class TrayApp(QObject):
         self.job: IndexJob | None = None
         self.app, self.db_path, self.background = app, Path(db_path), background
         self.engine = Engine(self.db_path)
-        self.window = SearchWindow(self.engine)
+        self.listener = Listener(self._setting("voice_language") or "en")
+        self.window = SearchWindow(self.engine, listener=self.listener)
         self.watcher = None
         self.tray = QSystemTrayIcon(make_icon(), self.app)
         self.hotkey = self._claim_hotkey(hotkey)
@@ -673,9 +911,20 @@ class TrayApp(QObject):
         self.tray.activated.connect(self._clicked)
         self.tray.setContextMenu(self._build_menu())
         self.tray.show()
-        self._idle = QTimer(self, interval=60_000, timeout=self.engine.release_model_if_idle)
+        self._idle = QTimer(self, interval=60_000, timeout=self._release_if_idle)
         self._idle.start()
         QTimer.singleShot(int(delay * 1000), self._start_work)    # at login: let Windows settle first
+
+    def _setting(self, key: str) -> str | None:
+        db = dbm.connect(self.db_path)
+        try:
+            return dbm.get_meta(db, key)
+        finally:
+            db.close()
+
+    def _release_if_idle(self) -> None:
+        self.engine.release_model_if_idle()
+        self.listener.release_if_idle()
 
     def _claim_hotkey(self, wanted: str) -> str | None:
         hwnd = int(self.window.winId())

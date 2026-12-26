@@ -5,9 +5,9 @@
     python packaging/build.py                  # everything
     python packaging/build.py --no-installer   # only the dist/deskfind folder (portable)
 
-Steps: icon -> PyInstaller folder (tray app + CLI + the search model) -> smoke test of the
-built exe on demo files -> Inno Setup. Needs: pyinstaller (pip) and Inno Setup 6, plus the
-ONNX search model on this machine (`deskfind model status`).
+Steps: icon -> PyInstaller folder (tray app + CLI + the search and speech models) -> smoke
+test of the built exe on demo files -> Inno Setup. Needs: pyinstaller (pip) and Inno Setup 6,
+plus both ONNX models on this machine (`deskfind model status`, `deskfind voice status`).
 """
 from __future__ import annotations
 
@@ -89,6 +89,18 @@ def make_scan(out: Path) -> None:
     doc.save(out)
 
 
+def say(text: str, out: Path) -> Path:
+    """Windows' built-in offline voice speaking `text` into a 16 kHz WAV file."""
+    script = ("Add-Type -AssemblyName System.Speech; "
+              "$f = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo 16000, "
+              "([System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen), "
+              "([System.Speech.AudioFormat.AudioChannel]::Mono); "
+              "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+              f"$s.SetOutputToWaveFile('{out}', $f); $s.Speak('{text}'); $s.Dispose()")
+    subprocess.run(["powershell", "-NoProfile", "-Command", script], check=True, timeout=60)
+    return out
+
+
 def smoke_test(app_dir: Path) -> None:
     """The built CLI must index demo files with the bundled model and find the lab manual."""
     exe = app_dir / "deskfind.exe"
@@ -119,6 +131,13 @@ def smoke_test(app_dir: Path) -> None:
         answer = run("ask", "hydrology zebrafish report")                # only readable through Windows OCR
         if "scan_0042.pdf" not in answer:
             raise SystemExit(f"Windows OCR did not work in the built app:\n{answer}")
+        spoken = say("find the last lab manual I saved in November", Path(tmp) / "spoken.wav")
+        heard = run("voice", "transcribe", str(spoken))
+        if "Query:   find the last lab manual I saved in November" not in heard:
+            raise SystemExit(f"voice input did not work in the built app:\n{heard}")
+        status = run("voice", "status")
+        if "_internal" not in status or "ready" not in status:
+            raise SystemExit(f"the built app is not using its bundled speech model:\n{status}")
         app = subprocess.run([str(app_dir / "deskfind-app.exe"), "--db", str(db), "tray", "--quit"], env=env,
                              timeout=60)                                  # Qt loads; nothing running -> 1
         err = db.with_name("watch.err")
@@ -126,8 +145,8 @@ def smoke_test(app_dir: Path) -> None:
             raise SystemExit(f"the tray app did not start cleanly (exit {app.returncode}):\n"
                              f"{err.read_text(errors='replace') if err.exists() else ''}")
         first_launch(app_dir, Path(tmp) / "never-used" / "index.db", env)
-    print("   indexed demo files, found the lab manual and an OCR-only scan, tray app loads, bundled model used,\n"
-          "   first launch on a PC that never ran deskfind works")
+    print("   indexed demo files, found the lab manual and an OCR-only scan, understood a spoken question,\n"
+          "   tray app loads, bundled models used, first launch on a PC that never ran deskfind works")
 
 
 def first_launch(app_dir: Path, db: Path, env: dict) -> None:
@@ -165,9 +184,13 @@ def main() -> int:
 
     from deskfind import __version__
     from deskfind.embedder import model_dir, model_ready
+    from deskfind.voice import voice_dir, voice_ready
 
     if not model_ready():
         print("The search model is not on this machine yet. Run:  python -m deskfind model convert")
+        return 1
+    if not voice_ready():
+        print("The speech model is not on this machine yet. Run:  python -m deskfind voice convert")
         return 1
     BUILD.mkdir(exist_ok=True)
     started = time.time()
@@ -178,7 +201,8 @@ def main() -> int:
     version_file(__version__, version_txt)
 
     step("PyInstaller (a few minutes)")
-    env = dict(os.environ, DESKFIND_BUNDLE_MODEL=str(model_dir()), DESKFIND_ICON=str(icon),
+    env = dict(os.environ, DESKFIND_BUNDLE_MODEL=str(model_dir()), DESKFIND_BUNDLE_VOICE=str(voice_dir()),
+               DESKFIND_ICON=str(icon),
                DESKFIND_VERSION_FILE=str(version_txt))
     subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--log-level", "WARN",
                     "--distpath", str(DIST), "--workpath", str(BUILD / "pyinstaller"), str(HERE / "deskfind.spec")],

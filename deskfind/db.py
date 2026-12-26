@@ -121,7 +121,7 @@ def connect(path: Path) -> sqlite3.Connection:
 
 
 _KEEP_META = ("excludes", "vision_url", "vision_model", "ocr_auto", "ocr_auto_scope", "ocr_auto_owned",
-              "tray_hotkey")
+              "tray_hotkey", "voice_language")
 
 
 def _migrate(db) -> None:

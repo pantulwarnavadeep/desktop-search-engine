@@ -26,11 +26,11 @@ def app():
 
 
 @pytest.fixture
-def box(app, indexed):
+def box(app, indexed, tmp_path):
     _, db, _ = indexed
     opened = []
     session = Session(Searcher(db), now=NOW, opener=opened.append, revealer=opened.append)
-    engine = tray.Engine(Path("unused.db"), sync=True, session_factory=lambda: session)
+    engine = tray.Engine(tmp_path / "index.db", sync=True, session_factory=lambda: session)   # tray.ini goes here
     window = tray.SearchWindow(engine)
     engine.start()
     window.opened = opened
@@ -157,3 +157,89 @@ def test_index_job_reads_a_folder_and_reports_progress(app, tmp_path, monkeypatc
     db = dbm.connect(tmp_path / "index.db")
     assert dbm.roots(db) == [str(corpus.resolve())]
     assert db.execute("SELECT COUNT(*) FROM files").fetchone()[0] == seen[-1]
+
+
+# --- moving the box ----------------------------------------------------------------------------
+def drag(window, start, end):
+    """Press at `start`, move to `end`, release: global screen points, like a real mouse."""
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    def send(kind, point, button, buttons):
+        local = QPointF(window.mapFromGlobal(point))
+        QtWidgets.QApplication.sendEvent(window, QMouseEvent(kind, local, QPointF(point), button, buttons,
+                                                             Qt.NoModifier))
+
+    send(QEvent.MouseButtonPress, start, Qt.LeftButton, Qt.LeftButton)
+    if end != start:
+        send(QEvent.MouseMove, end, Qt.NoButton, Qt.LeftButton)
+    send(QEvent.MouseButtonRelease, end, Qt.LeftButton, Qt.NoButton)
+
+
+def test_the_box_can_be_dragged_and_opens_there_next_time(app, box):
+    from PySide6.QtCore import QPoint
+
+    box.summon()
+    settle(app)
+    start = box.pos()
+    grab = start + QPoint(20, 8)                                  # on the top edge, above the text box
+    assert box.childAt(QPoint(20, 8)) in (None, box.findChild(QtWidgets.QFrame, "panel"))
+    drag(box, grab, grab + QPoint(-15, 60))
+    assert box.pos() == start + QPoint(-15, 60)
+    box.hide()
+    box.summon()                                                  # reopens where it was left
+    assert box.pos() == start + QPoint(-15, 60)
+
+    again = tray.SearchWindow(box.engine)                         # and after a restart (same tray.ini)
+    try:
+        again.summon()
+        assert again.pos() == start + QPoint(-15, 60)
+    finally:
+        again.close()
+
+
+def test_text_lines_move_the_box_but_a_plain_click_changes_nothing(app, box):
+    from PySide6.QtCore import QPoint
+
+    box.summon()
+    settle(app)
+    footer = box.footer.geometry().center()
+    footer = box.footer.parentWidget().mapTo(box, footer)
+    assert box.childAt(footer) is not box.footer                  # presses on it reach the window
+    assert box.childAt(box.input.geometry().center()) is not None   # typing area is not a handle
+    where = box.pos()
+    drag(box, box.mapToGlobal(QPoint(20, 8)), box.mapToGlobal(QPoint(20, 8)))
+    assert box.pos() == where and box.saved_spot() is None
+
+
+def test_double_click_puts_it_back_in_the_middle(app, box):
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    box.summon()
+    settle(app)
+    middle = box.pos()
+    grab = box.mapToGlobal(box.rect().topLeft()) + (box.rect().topRight() - box.rect().topLeft()) / 2
+    grab.setY(grab.y() + 6)
+    drag(box, grab, grab + type(grab)(-30, 80))
+    assert box.pos() != middle and box.saved_spot() is not None
+    point = box.mapToGlobal(type(grab)(20, 6))
+    QtWidgets.QApplication.sendEvent(box, QMouseEvent(QEvent.MouseButtonDblClick, QPointF(box.mapFromGlobal(point)),
+                                                      QPointF(point), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+    assert box.pos() == middle and box.saved_spot() is None
+
+
+def test_results_never_run_off_the_bottom_of_the_screen(app, box):
+    from PySide6.QtCore import QPoint
+
+    box.summon()
+    settle(app)
+    area = box.screen().availableGeometry()
+    grab = box.mapToGlobal(QPoint(20, 8))
+    drag(box, grab, grab + QPoint(0, area.bottom() - box.y() - 40))   # dropped near the bottom edge
+    assert box.geometry().bottom() <= area.bottom()
+    box.input.setText("find the last lab manual work i saved in nov")
+    box._enter()
+    settle(app)
+    assert box.list.isVisible() and box.height() > 200            # results made it taller...
+    assert area.contains(box.geometry())                          # ...and it moved up to stay on screen

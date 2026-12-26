@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from datetime import datetime
@@ -589,6 +590,84 @@ def cmd_model(args) -> int:
     return 0
 
 
+def cmd_voice(args) -> int:
+    """Speak instead of typing: the speech model, the language, and trying the microphone."""
+    from . import voice as V
+
+    db = dbm.connect(args.db)
+    language = dbm.get_meta(db, "voice_language") or "en"
+    action, rest = (args.action or ["status"])[0], (args.action or [])[1:]
+    if action == "language":
+        if rest:
+            code = rest[0].lower()
+            known = None
+            if V.voice_ready():
+                known = json.loads((V.voice_dir() / "voice.json").read_text(encoding="utf-8"))["languages"]
+            if code != "auto" and known is not None and code not in known:
+                print(f"Not a language Whisper knows: {code}. Examples: en, hi, te, ta, auto")
+                return 2
+            dbm.set_meta(db, "voice_language", code)
+            db.commit()
+            language = code
+        print(f"Voice language: {language}" + ("  (detected each time)" if language == "auto" else ""))
+        print("Change it with:  deskfind voice language <code>   e.g. en, hi, te, ta, or auto")
+        return 0
+    db.close()
+    if action in ("convert", "download"):
+        if config.FROZEN and V.voice_ready():
+            print("The installed app comes with its speech model; nothing to do.")
+            return 0
+        print("Converting Whisper base to ONNX (needs torch, transformers and onnx)"
+              + ("; downloading it first if needed (~290 MB)" if action == "download" else "") + "...", flush=True)
+        try:
+            V.export_from_torch(allow_download=action == "download")
+        except Exception as err:
+            print(f"Could not convert: {type(err).__name__}: {err}")
+            if action == "convert":
+                print("If Whisper base is not on this PC yet:  deskfind voice download")
+            return 1
+    if action in ("transcribe", "listen"):
+        transcriber = V.Transcriber(language)
+        try:
+            if action == "transcribe":
+                if not rest:
+                    print("Which file?  deskfind voice transcribe recording.wav")
+                    return 2
+                heard = transcriber.transcribe(V.read_wav(Path(rest[0])))
+                problem = None
+            else:
+                import threading
+
+                print("Listening... speak now (it stops when you pause; Ctrl+C to cancel).", flush=True)
+                audio, ep = V.Microphone().record(threading.Event())
+                heard = transcriber.transcribe(audio) if ep.heard_speech else None
+                problem = V.explain(ep, heard)
+        except V.VoiceUnavailable as err:
+            print(err)
+            return 1
+        if problem:
+            print(problem)
+            return 1
+        print(f"Heard:   {heard.text}")
+        print(f"Query:   {V.tidy(heard.text)}")
+        print(f"         {heard.language}, {heard.seconds:.2f} s, no-speech {heard.no_speech:.0%}")
+        return 0
+    print(f"Model:    {V.VOICE_MODEL} on ONNX Runtime (runs on this PC; nothing is uploaded)")
+    print(f"Folder:   {V.voice_dir()}")
+    if V.voice_ready():
+        size = sum(f.stat().st_size for f in V.voice_dir().iterdir()) / 1e6
+        print(f"Status:   ready ({size:.0f} MB)")
+    else:
+        print("Status:   not there yet. 'deskfind voice convert' (from the Hugging Face cache, no download) "
+              "or 'deskfind voice download'")
+    print(f"Language: {language}")
+    try:
+        print(f"Mic:      {V.default_microphone() or 'none found'}")
+    except V.VoiceUnavailable as err:
+        print(f"Mic:      {err}")
+    return 0
+
+
 def cmd_demo(args) -> int:
     from .demo import make_demo_corpus
 
@@ -678,6 +757,11 @@ def main(argv=None) -> int:
     p = sub.add_parser("model", help="the search model (ONNX): status | convert | download")
     p.add_argument("action", choices=["status", "convert", "download"], nargs="?", default="status")
     p.set_defaults(func=cmd_model)
+
+    p = sub.add_parser("voice", help="speak instead of typing: status | convert | download | listen | "
+                                     "transcribe FILE | language CODE")
+    p.add_argument("action", nargs="*", metavar="status | convert | download | listen | transcribe FILE | language CODE")
+    p.set_defaults(func=cmd_voice)
 
     args = parser.parse_args(argv)
     from .embedder import ModelMissing
