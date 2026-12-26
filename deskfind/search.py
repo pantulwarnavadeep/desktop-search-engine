@@ -42,6 +42,7 @@ class SearchOutcome:
     weak: bool = False                # nothing scored above MIN_SCORE
     candidates: int = 0               # files left after date/type filters
     total: int = 0
+    outside: list[Result] = field(default_factory=list)   # best match ignoring the dates
 
 
 @dataclass
@@ -59,6 +60,7 @@ GROUP_ORDER = [
     "Edited versions",
     "Same file name elsewhere",
     "Related (same topic)",
+    "Related by name (content not readable)",
 ]
 
 
@@ -291,8 +293,11 @@ class Searcher:
 
         for sim, p in sorted(related, reverse=True)[: config.MAX_RELATED]:
             res = self.result(p)
-            res.similarity, res.group = sim, "Related (same topic)"
-            out.groups["Related (same topic)"].append(res)
+            # Without text on either side the score only compares names, so say so.
+            by_name = not (self.content_ok[t] and self.content_ok[p])
+            res.group = "Related by name (content not readable)" if by_name else "Related (same topic)"
+            res.similarity = sim
+            out.groups[res.group].append(res)
         for g, items in out.groups.items():
             if g != "Exact copies":
                 items.sort(key=lambda r: -(r.similarity or 0))

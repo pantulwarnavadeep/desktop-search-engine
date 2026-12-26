@@ -89,7 +89,12 @@ class Session:
 
     def _find(self, pq: ParsedQuery) -> Reply:
         outcome = self.searcher.find(pq)
-        self.results = list(outcome.results)
+        if not outcome.results and pq.topic and (pq.date_from or pq.date_to):
+            # Memory for dates is fuzzy: offer the best match saved at another time.
+            wider = self.searcher.find(replace(pq, date_from=None, date_to=None, date_label="", limit=1))
+            if wider.results and not wider.weak:
+                outcome.outside = wider.results
+        self.results = list(outcome.results or outcome.outside)
         self.focus = self.results[0] if self.results else None
         self.last_query, self.offset = pq, 0
         if self.searcher.n == 0:

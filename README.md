@@ -104,8 +104,8 @@ Optional: with [Ollama](https://ollama.com) running a small model (`ollama pull 
                  index (once, then incremental)
  folders ─► scan ─► extract text ─► fingerprints ─► embeddings ─► SQLite
             skip venv/.git/AppData   sha256 of bytes   MiniLM: file "card"   files, chunks,
-            OneDrive placeholders    sha256 of words   + 160-word chunks     FTS5 keyword index
-                                     MinHash (5-word groups)
+            ArduinoData, VMs         sha256 of words   + 160-word chunks     FTS5 keyword index
+            OneDrive placeholders    MinHash (5-word groups)
 
                  ask
  "last lab manual in nov" ─► parser ─► {topic, date range, sort, type, action}
@@ -153,7 +153,7 @@ deskfind/
   embedder.py      MiniLM (sentence-transformers) or an offline hashing embedder
   db.py            SQLite schema (files, chunks, FTS5)
   demo.py          builds the sample student folder used in the demo and tests
-tests/             35 tests; offline, about 5 s
+tests/             36 tests; offline, about 5 s
 ```
 
 ## Tests

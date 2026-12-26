@@ -54,6 +54,10 @@ def render_results(reply: Reply) -> str:
         where = f" saved {pq.date_label}" if pq.date_label else ""
         lines.append(f"No files{where} match '{pq.topic or 'anything'}'"
                      + (f" ({out.total} files indexed)." if out.total else "."))
+        for r in out.outside:
+            lines.append(f"\nClosest match saved at another time:\n {c(' 1.', '1')} {c(r.name, '1;36')}"
+                         f"\n    saved {when(r.modified)}   {c(str(Path(r.path).parent), '2')}")
+            lines.append(c("\nTry: 'open 1', 'find similar copies of it'", "2"))
         return "\n".join(lines)
     if out.weak:
         lines.append(c("No strong match - closest files:", "33"))

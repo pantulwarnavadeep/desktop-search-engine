@@ -51,6 +51,8 @@ SKIP_DIRS = {
     ".mypy_cache", ".tox", ".gradle", "target", "bin", "obj",
     "appdata", "windows", "program files", "program files (x86)", "programdata",
     "$recycle.bin", "system volume information", "recovery",
+    "arduinodata",          # Arduino IDE package cache (thousands of library headers)
+    "virtual machines",     # VMware's default VM folder (disk images and vmware.log)
 }
 
 # Windows attributes for cloud-only placeholders (OneDrive "Files On-Demand").

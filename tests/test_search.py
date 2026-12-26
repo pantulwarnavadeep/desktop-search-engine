@@ -6,7 +6,7 @@ from pathlib import Path
 
 from deskfind import config
 from deskfind.features import copy_stem
-from deskfind.indexer import _prepare, index_roots
+from deskfind.indexer import _prepare, index_roots, iter_files
 from deskfind.search import Searcher
 from deskfind.session import Session
 
@@ -73,9 +73,21 @@ def test_date_only_query_lists_newest_first(session):
     assert names(reply.outcome.results)[0] == "app.py"
 
 
-def test_nothing_found_is_reported(session):
+def test_wrong_date_points_to_closest_match(session):
     reply = session.handle("lab manual from 2019")
     assert reply.kind == "results" and reply.outcome.results == []
+    assert "lab manual" in reply.outcome.outside[0].name.lower().replace("_", " ")
+    session.handle("open 1")                                  # the hint is actionable
+    assert session.opened[-1] == reply.outcome.outside[0].path
+
+
+def test_tool_folders_are_skipped(tmp_path):
+    for rel in ["ArduinoData/packages/avr/io.h", "Virtual Machines/kali/vmware.log",
+                "node_modules/x/index.js", "Labs/report.txt"]:
+        f = tmp_path / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("text")
+    assert [p.name for p in iter_files(tmp_path)] == ["report.txt"]
 
 
 def test_incremental_reindex(tmp_path):
