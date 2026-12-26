@@ -248,7 +248,7 @@ class Watcher:
         from watchdog.observers import Observer
 
         base = self.db_path.parent
-        own = tuple(norm(str(base / n)) for n in (self.db_path.name, "watch.log", "watch.lock"))
+        own = tuple(norm(str(base / n)) for n in (self.db_path.name, "watch.log", "watch.lock", "watch.err"))
 
         class Handler(FileSystemEventHandler):
             def on_any_event(self, event):
@@ -282,6 +282,7 @@ class Watcher:
         """Blocking loop (use start() to run it in a background thread)."""
         if not self.lock.acquire():
             raise RuntimeError(f"another watcher is already running (pid {self.lock.holder_pid()})")
+        log.info("lock taken (pid %s)", os.getpid())
         db = dbm.connect(self.db_path)
         roots = dbm.roots(db)
         self._roots = roots

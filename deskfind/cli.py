@@ -342,6 +342,7 @@ def cmd_recent(args) -> int:
 
 
 def cmd_watch(args) -> int:
+    import logging
     import time
 
     from .watch import InstanceLock, Watcher, describe_events, log_to_file, set_low_priority
@@ -352,12 +353,19 @@ def cmd_watch(args) -> int:
     if not roots:
         print("Nothing indexed yet. Run:  python -m deskfind index --pc   (or a folder)")
         return 1
+    log = logging.getLogger("deskfind.watch")
+    if args.background:
+        # pythonw has no console: whatever happens must end up in the log, or it is invisible.
+        log_path = log_to_file(args.db)
+        if sys.stderr is None:                # tracebacks, also from threads, go to watch.err
+            sys.stderr = open(log_path.with_name("watch.err"), "a", encoding="utf-8", buffering=1)
+        log.info("starting in the background (pid %s); first scan in %.0f s", os.getpid(), args.delay)
     pid = InstanceLock(args.db).holder_pid()
     if pid:
+        log.info("another watcher is already running (pid %s); this one exits", pid)
         print(f"A watcher is already running (pid {pid}). Stop it with:  python -m deskfind stop")
         return 1
     if args.background:                       # started at login: no window, be polite
-        log_to_file(args.db)
         set_low_priority()
         time.sleep(args.delay)                # let Windows and your other apps start first
     else:
@@ -376,8 +384,13 @@ def cmd_watch(args) -> int:
     except KeyboardInterrupt:
         print("\nStopped.")
     except RuntimeError as err:               # lost the race with another watcher
+        log.info("not started: %s", err)
         print(err)
         return 1
+    except BaseException:
+        log.exception("watcher crashed")      # visible in watch.log even without a console
+        raise
+    log.info("watcher stopped")
     return 0
 
 
