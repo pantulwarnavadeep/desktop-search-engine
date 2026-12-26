@@ -152,14 +152,12 @@ class Worker:
             env.update(OMP_NUM_THREADS=threads, MKL_NUM_THREADS=threads)
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(Path(__file__).resolve().parents[1]),
                                                           env.get("PYTHONPATH")]))
-        exe = sys.executable                             # console python + no window: reliable pipes
-        if exe.lower().endswith("pythonw.exe") and Path(exe).with_name("python.exe").exists():
-            exe = str(Path(exe).with_name("python.exe"))
+        env["PYTHONIOENCODING"] = "utf-8"
         flags = 0
         if sys.platform == "win32":
             flags = CREATE_NO_WINDOW | (BELOW_NORMAL_PRIORITY_CLASS if self.background else 0)
         self.proc = subprocess.Popen(
-            [exe, "-m", "deskfind", "--db", str(self.db_path), "_worker"],
+            config.cli_argv("--db", str(self.db_path), "_worker"),   # console process + no window: reliable pipes
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", env=env, creationflags=flags)
         log.info("worker started (pid %s)", self.proc.pid)
@@ -359,6 +357,8 @@ def autostart_command(db_path: Path, command: str = "watch") -> str:
 
     command: 'tray' (the app: search box + watcher) or 'watch' (the watcher alone).
     """
+    if config.FROZEN:                                    # the installed app
+        return f'"{config.APP_DIR / "deskfind-app.exe"}" --db "{db_path}" {command} --background'
     exe = Path(sys.executable)
     pyw = exe.with_name("pythonw.exe") if exe.with_name("pythonw.exe").exists() else exe
     pkg_parent = str(Path(__file__).resolve().parents[1])

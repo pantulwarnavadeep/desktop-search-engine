@@ -9,14 +9,40 @@ embeddings -> same meaning (computed in embedder.py)
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import re
 from pathlib import Path
 
 import numpy as np
-from datasketch import MinHash
 
 from . import config
+
+# MinHash exactly as datasketch.MinHash(num_perm, seed).update_batch computes it (CPU path),
+# so signatures stored by earlier versions still compare equal. Kept here because importing
+# datasketch loads scipy, ~75 MB the installed app would carry for nothing.
+_MERSENNE = np.uint64((1 << 61) - 1)
+_MAX_HASH = np.uint64((1 << 32) - 1)
+
+
+@functools.lru_cache(maxsize=4)
+def _permutations(num_perm: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
+    gen = np.random.RandomState(seed)
+    a, b = np.array([(gen.randint(1, _MERSENNE, dtype=np.uint64), gen.randint(0, _MERSENNE, dtype=np.uint64))
+                     for _ in range(num_perm)], dtype=np.uint64).T
+    return a, b
+
+
+def _minhash(items: list[bytes], num_perm: int, seed: int = 1, batch: int = 4096) -> np.ndarray:
+    a, b = _permutations(num_perm, seed)
+    values = np.full(num_perm, _MAX_HASH, dtype=np.uint64)
+    # In slices: (items x permutations) for a million-word file would need gigabytes.
+    for i in range(0, len(items), batch):
+        hv = np.array([int.from_bytes(hashlib.sha1(x).digest()[:4], "little") for x in items[i : i + batch]],
+                      dtype=np.uint64, ndmin=2).T
+        phv = np.bitwise_and((hv * a + b) % _MERSENNE, _MAX_HASH)
+        values = np.minimum(values, phv.min(axis=0))
+    return values
 
 _WORD = re.compile(r"\w+")
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])")
@@ -45,12 +71,7 @@ def minhash_signature(ws: list[str]) -> bytes | None:
         return None
     k = config.SHINGLE_SIZE
     shingles = list({" ".join(ws[i : i + k]).encode() for i in range(len(ws) - k + 1)})
-    mh = MinHash(num_perm=config.NUM_PERM, seed=1)
-    # update_batch builds a (shingles x permutations) array: feed it in slices so a
-    # million-word file needs a few MB, not gigabytes. The signature is identical.
-    for i in range(0, len(shingles), 4096):
-        mh.update_batch(shingles[i : i + 4096])
-    return mh.hashvalues.astype(np.uint64).tobytes()
+    return _minhash(shingles, config.NUM_PERM).tobytes()
 
 
 def humanize(stem: str) -> str:

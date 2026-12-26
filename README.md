@@ -60,7 +60,13 @@ Opened: ...\Desktop\lab manual final.docx
 
 The newest file saved in November in that folder is actually an ML assignment (28 Nov). A plain "sort by date" search would return it. deskfind first keeps only files that match *lab manual* and then sorts by date.
 
-## Quick start (Windows, PowerShell)
+## Install (Windows 10/11)
+
+Download `deskfind-setup-<version>.exe` from the [Releases](https://github.com/pantulwarnavadeep/desktop-search-engine/releases) page and run it. It installs for your user only: no administrator rights, no Python, nothing downloaded later (the search model is inside). On first start it asks what to search (Desktop/Documents/Downloads, the whole PC or chosen folders) and whether to start at sign-in, then reads your files in the background while you can already search with **Alt+Space**. Uninstall from Settings > Apps; it asks before deleting the index, and never touches your files.
+
+The installer is not code-signed yet, so Windows SmartScreen may say "Windows protected your PC": click **More info > Run anyway**, or build it yourself (below).
+
+## Quick start from source (Windows, PowerShell)
 
 ```powershell
 git clone https://github.com/pantulwarnavadeep/desktop-search-engine.git
@@ -262,8 +268,19 @@ deskfind/
   embedder.py      MiniLM on ONNX Runtime (or PyTorch), model conversion/download, hashing embedder for tests
   db.py            SQLite schema (roots, folders, files, events, chunks, FTS5, trigram names)
   demo.py          builds the sample student folder used in the demo and tests
-tests/             89 tests; offline, about 20 s
+packaging/          build.py, PyInstaller recipe, Inno Setup script, app/CLI entry points
+tests/             92 tests; offline, about 20 s
 ```
+
+## Building the installer
+
+```powershell
+pip install -r packaging/requirements-build.txt     # PyInstaller; also install Inno Setup 6 (per-user is fine)
+python packaging/build.py                           # -> dist/deskfind-setup-<version>.exe
+python packaging/build.py --no-installer            # only the portable dist/deskfind folder
+```
+
+`build.py` paints the icon, bundles the tray app (`deskfind-app.exe`, no console) and the CLI (`deskfind.exe`) in one folder with the ONNX model, leaves out what the app never loads (PyTorch, the Hugging Face client, Jupyter, pymupdf's layout models, Qt's software OpenGL), then smoke-tests the built exe on the demo files: it must index them with the bundled model, find the November lab manual, read a scan through Windows OCR and start the tray app. Only then does Inno Setup (`packaging/deskfind.iss`) make the installer.
 
 ## Tests
 
@@ -297,7 +314,7 @@ Whole PC, two drives: 62,545 files in 2,834 folders, of which 6,537 documents we
 - All vectors are held in memory (about 100 MB for 50,000 files). Beyond a few hundred thousand files: `MinHashLSH` and an HNSW index (FAISS or sqlite-vec).
 - Changes made while the watcher isn't running are picked up by its catch-up scan at the next start. The first change after an idle period takes a few seconds longer, to start the worker and load the model.
 - With admin rights, reading the USN change journal would also catch changes made while deskfind was off, even renames, with no rescan. Not done, so deskfind can run as a normal user.
-- Planned: an installer (PyInstaller + Inno Setup), and question answering over the found files with a local LLM.
+- Planned: a code-signed installer and automatic updates, and question answering over the found files with a local LLM.
 
 ## License
 

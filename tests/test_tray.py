@@ -115,3 +115,45 @@ def test_one_app_per_index_and_it_starts_at_login(tmp_path):
     assert a == tray._server_name(Path(str(tmp_path / "index.db").upper()))
     cmd = autostart_command(tmp_path / "index.db", "tray")
     assert "'tray', '--background'" in cmd and "pythonw" in cmd.lower()
+
+
+def test_login_entry_is_recognised_in_both_forms():
+    assert tray.is_tray_command("\"pythonw.exe\" -c \"...main(['--db', 'x.db', 'tray', '--background'])\"")
+    assert tray.is_tray_command('"C:\\Apps\\deskfind\\deskfind-app.exe" --db "x.db" tray --background')
+    assert not tray.is_tray_command("\"pythonw.exe\" -c \"...main(['--db', 'x.db', 'watch', '--background'])\"")
+    assert not tray.is_tray_command(None)
+
+
+def test_first_run_choices_become_index_arguments(app, monkeypatch, tmp_path):
+    from deskfind import places
+
+    monkeypatch.setattr(places, "known_folders", lambda: {"desktop": "D1", "documents": "D2", "downloads": "D3"})
+    monkeypatch.setattr(places, "fixed_drives", lambda: ["C:\\", "A:\\"])
+    d = tray.SetupDialog(first_run=True)
+    assert d.home_btn.isChecked() and d.index_args() == ["D1", "D2", "D3"]
+    assert "C:, A:" in d.pc_btn.text()
+    d.pc_btn.setChecked(True)
+    assert d.index_args() == ["--pc"]
+    d.folders.addItem(str(tmp_path))
+    d.pick_btn.setChecked(True)
+    assert d.index_args() == [str(tmp_path)]
+    assert not tray.SetupDialog(first_run=False).start_at_login.isVisibleTo(d)
+
+
+def test_index_job_reads_a_folder_and_reports_progress(app, tmp_path, monkeypatch):
+    from deskfind import db as dbm
+    from deskfind.demo import make_demo_corpus
+
+    monkeypatch.setenv("DESKFIND_EMBEDDER", "hashing")            # the child process stays offline
+    corpus = tmp_path / "corpus"
+    make_demo_corpus(corpus, year=2026)
+    job = tray.IndexJob(tmp_path / "index.db", [str(corpus)])
+    seen, finished = [], []
+    job.progress.connect(seen.append, Qt.DirectConnection)
+    job.done.connect(lambda ok, out: finished.append((ok, out)), Qt.DirectConnection)
+    job._run()                                                    # in this thread, for the test
+    assert finished and finished[0][0], finished
+    assert seen and seen[-1] > 10
+    db = dbm.connect(tmp_path / "index.db")
+    assert dbm.roots(db) == [str(corpus.resolve())]
+    assert db.execute("SELECT COUNT(*) FROM files").fetchone()[0] == seen[-1]

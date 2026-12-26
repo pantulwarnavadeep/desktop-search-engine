@@ -12,10 +12,13 @@ Starting it a second time just shows the first one's search box.
 """
 from __future__ import annotations
 
+import collections
 import ctypes
 import html
 import logging
 import os
+import re
+import subprocess
 import sys
 import threading
 import time
@@ -26,10 +29,11 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QApplication, QFrame, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
-                               QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
+                               QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
+                               QPushButton, QRadioButton, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget)
 
-from . import db as dbm
+from . import config, db as dbm
 from .places import pretty
 
 log = logging.getLogger("deskfind.tray")
@@ -491,22 +495,172 @@ class SearchWindow(QWidget):
         self.resize(760, self.sizeHint().height())
 
 
+# --- first run: what to index --------------------------------------------------------------------
+class SetupDialog(QDialog):
+    """Asks what deskfind should search, once, when there is no index yet (or from the tray menu)."""
+
+    def __init__(self, first_run: bool = True, autostart: bool = True, parent=None):
+        super().__init__(parent, Qt.WindowStaysOnTopHint)
+        from .places import fixed_drives, known_folders
+
+        self.setWindowTitle("Set up deskfind" if first_run else "Add folders to deskfind")
+        self.setWindowIcon(make_icon(tile=True))
+        self.setMinimumWidth(500)
+        known = known_folders()
+        self.home = [known[k] for k in ("desktop", "documents", "downloads") if k in known]
+        drives = fixed_drives()
+        box = QVBoxLayout(self)
+        intro = QLabel("<b>What should deskfind search?</b><br>Everything stays on this PC: files are read here "
+                       "and nothing is uploaded." if first_run else "<b>Which folders should deskfind add?</b>")
+        intro.setWordWrap(True)
+        box.addWidget(intro)
+        self.choice = QButtonGroup(self)
+        self.home_btn = QRadioButton("Desktop, Documents and Downloads (usually a few minutes)")
+        self.pc_btn = QRadioButton(f"The whole PC: {', '.join(d.rstrip(chr(92)) for d in drives)} "
+                                   "(the first time can take an hour or more)")
+        self.pick_btn = QRadioButton("Folders I choose:")
+        for i, b in enumerate((self.home_btn, self.pc_btn, self.pick_btn)):
+            self.choice.addButton(b, i)
+            box.addWidget(b)
+        self.folders = QListWidget()
+        self.folders.setMaximumHeight(90)
+        add = QPushButton("Add a folder...")
+        add.clicked.connect(self._add_folder)
+        row = QHBoxLayout()
+        row.setContentsMargins(24, 0, 0, 0)
+        row.addWidget(self.folders, 1)
+        row.addWidget(add, 0, Qt.AlignTop)
+        box.addLayout(row)
+        (self.home_btn if first_run else self.pick_btn).setChecked(True)
+        self.start_at_login = QCheckBox("Start deskfind when I sign in to Windows")
+        self.start_at_login.setChecked(autostart)
+        self.start_at_login.setVisible(first_run)
+        box.addWidget(self.start_at_login)
+        note = QLabel("You can keep working while it reads your files. Scanned PDFs and handwritten notes are "
+                      "read later, while the PC is idle.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: gray;")
+        box.addWidget(note)
+        buttons = QDialogButtonBox()
+        buttons.addButton("Start", QDialogButtonBox.AcceptRole)
+        buttons.addButton("Not now", QDialogButtonBox.RejectRole)
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        box.addWidget(buttons)
+
+    def _add_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Choose a folder for deskfind to search")
+        if folder:
+            self.folders.addItem(str(Path(folder)))
+            self.pick_btn.setChecked(True)
+
+    def _accept(self) -> None:
+        if self.pick_btn.isChecked() and not self.folders.count():
+            self._add_folder()
+            if not self.folders.count():
+                return
+        self.accept()
+
+    def index_args(self) -> list[str]:
+        """Arguments for `deskfind index`."""
+        if self.pc_btn.isChecked():
+            return ["--pc"]
+        if self.pick_btn.isChecked():
+            return [self.folders.item(i).text() for i in range(self.folders.count())]
+        return list(self.home)
+
+
+class IndexJob(QObject):
+    """Runs `deskfind index ...` in a hidden console process and reports its progress."""
+
+    progress = Signal(int)                # files looked at so far
+    done = Signal(bool, str)              # ok, last lines of output
+
+    def __init__(self, db_path: Path, args: list[str]):
+        super().__init__()
+        self.argv = config.cli_argv("--db", str(db_path), "index", *args)
+        self.proc: subprocess.Popen | None = None
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, name="deskfind-index", daemon=True).start()
+
+    def _run(self) -> None:
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", DESKFIND_DOWNLOAD="1")
+        if not config.FROZEN:
+            env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(Path(__file__).resolve().parents[1]),
+                                                              env.get("PYTHONPATH")]))
+        flags = 0x08000000 | 0x00004000 if sys.platform == "win32" else 0   # no window, below-normal priority
+        tail: collections.deque[str] = collections.deque(maxlen=12)
+        log.info("indexing: %s", " ".join(self.argv[1:]))
+        try:
+            self.proc = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, env=env, creationflags=flags)
+            buf = b""
+            while chunk := self.proc.stdout.read1(4096):
+                buf += chunk
+                *lines, buf = re.split(rb"[\r\n]", buf)
+                for raw in lines:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line:
+                        continue
+                    m = re.match(r"files ([\d,]+) \|", line)
+                    if m:
+                        self.progress.emit(int(m.group(1).replace(",", "")))
+                    tail.append(line)
+            ok = self.proc.wait() == 0
+        except OSError as err:
+            ok, tail = False, collections.deque([str(err)])
+        for line in tail:
+            log.info("index: %s", line)
+        self.done.emit(ok, "\n".join(tail))
+
+    def cancel(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+
+
 # --- the tray icon -----------------------------------------------------------------------------
-def make_icon(color: str = "#0a64c8") -> QIcon:
-    pix = QPixmap(64, 64)
+def icon_pixmap(size: int = 64, tile: bool = False) -> QPixmap:
+    """A magnifying glass, painted (no image files). tile=True: white on a blue rounded square."""
+    pix = QPixmap(size, size)
     pix.fill(Qt.transparent)
     p = QPainter(pix)
     p.setRenderHint(QPainter.Antialiasing)
-    p.setPen(QPen(QColor(color), 8, Qt.SolidLine, Qt.RoundCap))
-    p.drawEllipse(8, 8, 34, 34)
-    p.drawLine(38, 38, 56, 56)
+    k = size / 64
+    if tile:
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#0a64c8"))
+        p.drawRoundedRect(0, 0, size, size, 14 * k, 14 * k)
+        p.setPen(QPen(QColor("white"), 6.5 * k, Qt.SolidLine, Qt.RoundCap))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(14 * k, 12 * k, 26 * k, 26 * k)
+        p.drawLine(36 * k, 35 * k, 50 * k, 49 * k)
+    else:
+        p.setPen(QPen(QColor("#0a64c8"), 8 * k, Qt.SolidLine, Qt.RoundCap))
+        p.drawEllipse(8 * k, 8 * k, 34 * k, 34 * k)
+        p.drawLine(38 * k, 38 * k, 56 * k, 56 * k)
     p.end()
-    return QIcon(pix)
+    return pix
+
+
+def make_icon(tile: bool = False) -> QIcon:
+    icon = QIcon()
+    for size in (16, 20, 24, 32, 48, 64, 128):
+        icon.addPixmap(icon_pixmap(size, tile))
+    return icon
+
+
+def is_tray_command(command: str | None) -> bool:
+    """Does a start-at-login command start the tray app (source or installed form)?"""
+    return bool(command) and bool(re.search(r"'tray'|\stray\s", command))
 
 
 class TrayApp(QObject):
+    watching = Signal(str)                # menu text, set from the watcher thread
+
     def __init__(self, app: QApplication, db_path: Path, hotkey: str, background: bool, delay: float):
         super().__init__()
+        self.job: IndexJob | None = None
         self.app, self.db_path, self.background = app, Path(db_path), background
         self.engine = Engine(self.db_path)
         self.window = SearchWindow(self.engine)
@@ -543,9 +697,11 @@ class TrayApp(QObject):
         label = f"Search\t{hotkey_label(self.hotkey)}" if self.hotkey else "Search"
         menu.addAction(label, self.window.summon)
         menu.addAction("Recent changes", self._recent)
+        menu.addAction("Add folders...", lambda: self.setup(first_run=False))
         menu.addSeparator()
         self.watch_state = menu.addAction("Watching: starting...")
         self.watch_state.setEnabled(False)
+        self.watching.connect(self.watch_state.setText)
         self.autostart = QAction("Start with Windows", menu, checkable=True)
         self.autostart.setChecked(self._autostart_is_tray())
         self.autostart.toggled.connect(self._set_autostart)
@@ -566,23 +722,92 @@ class TrayApp(QObject):
         self.window.search("recent changes")
 
     # -- background work ---------------------------------------------------------------
+    def _roots(self) -> list[str]:
+        db = dbm.connect(self.db_path)
+        try:
+            return dbm.roots(db)
+        finally:
+            db.close()
+
     def _start_work(self) -> None:
         self.engine.start()
+        if not self._roots():
+            self.watch_state.setText("Watching: nothing yet")
+            if self.background:
+                self.tray.showMessage("deskfind", "Click here to choose what deskfind should search.")
+                self.tray.messageClicked.connect(self.setup)
+            else:
+                QTimer.singleShot(300, self.setup)
+            return
+        self._watch()
+
+    def _watch(self) -> None:
+        """(Re)start the watcher so it covers every indexed folder."""
         from .watch import InstanceLock, Watcher
 
-        pid = InstanceLock(self.db_path).holder_pid()
-        if pid:
-            self.watch_state.setText(f"Watching: done by another deskfind (pid {pid})")
+        old, self.watcher = self.watcher, None
+
+        def run():
+            if old:
+                old.stop()
+            pid = InstanceLock(self.db_path).holder_pid()
+            if pid:
+                self.watching.emit(f"Watching: done by another deskfind (pid {pid})")
+                return
+            watcher = Watcher(self.db_path, background=True)
+            watcher.start()
+            self.watcher = watcher
+            self.watching.emit("Watching: " + ", ".join(self._roots()))
+
+        threading.Thread(target=run, name="deskfind-watch-start", daemon=True).start()
+
+    # -- choosing what to index ---------------------------------------------------------
+    def setup(self, first_run: bool | None = None) -> None:
+        if self.job:
+            self.tray.showMessage("deskfind", "Still reading your files; you can search what is done so far.")
+            return
+        if first_run is None:
+            first_run = not self._roots()
+        dialog = SetupDialog(first_run=first_run)
+        dialog.activateWindow()
+        if dialog.exec() != QDialog.Accepted:
+            return
+        if first_run and sys.platform == "win32":
+            self.autostart.setChecked(dialog.start_at_login.isChecked())
+        self.index(dialog.index_args())
+
+    def index(self, args: list[str]) -> None:
+        self.job = IndexJob(self.db_path, args)
+        self.job.progress.connect(self._indexing)
+        self.job.done.connect(self._indexed)
+        self.watch_state.setText("Reading your files...")
+        self.tray.showMessage("deskfind", "Reading your files in the background. You can already search "
+                              f"with {hotkey_label(self.hotkey) if self.hotkey else 'the tray icon'}; "
+                              "results fill in as it goes.")
+        self.job.start()
+
+    def _indexing(self, files: int) -> None:
+        text = f"Reading your files: {files:,} so far"
+        self.watch_state.setText(text)
+        self.tray.setToolTip(f"deskfind: {text.lower()}")
+        self.window._set_base(text)
+
+    def _indexed(self, ok: bool, output: str) -> None:
+        self.job = None
+        self.tray.setToolTip(f"deskfind: press {hotkey_label(self.hotkey)} to search" if self.hotkey
+                             else "deskfind: click to search")
+        if not ok:
+            self.watch_state.setText("Reading files failed (see Open log)")
+            self.tray.showMessage("deskfind", "Reading your files stopped with an error. "
+                                  "Open the log from the tray menu for details.", QSystemTrayIcon.Warning)
             return
         db = dbm.connect(self.db_path)
-        roots = dbm.roots(db)
+        total = db.execute("SELECT COUNT(*) FROM files").fetchone()[0]
         db.close()
-        if not roots:
-            self.watch_state.setText("Watching: nothing indexed yet (run 'deskfind index --pc')")
-            return
-        self.watcher = Watcher(self.db_path, background=True)
-        self.watcher.start()
-        self.watch_state.setText("Watching: " + ", ".join(roots))
+        self.window._set_base(f"{total:,} files indexed")
+        self.tray.showMessage("deskfind is ready", f"{total:,} files can be searched. Press "
+                              f"{hotkey_label(self.hotkey) if self.hotkey else 'the tray icon'} to search.")
+        self._watch()
 
     # -- start with Windows ------------------------------------------------------------
     def _autostart_is_tray(self) -> bool:
@@ -590,7 +815,7 @@ class TrayApp(QObject):
             return False
         from .watch import autostart_get
 
-        return " 'tray'" in (autostart_get() or "")
+        return is_tray_command(autostart_get())
 
     def _set_autostart(self, on: bool) -> None:
         from .watch import autostart_command, autostart_remove, autostart_set
@@ -604,6 +829,8 @@ class TrayApp(QObject):
         self.tray.hide()
         self.window.hide()
         self.engine.shutdown()
+        if self.job:
+            self.job.cancel()
         if self.watcher:
             threading.Thread(target=self.watcher.stop, daemon=True).start()
             QTimer.singleShot(3000, self.app.quit)                # give it a moment to close the worker
@@ -618,16 +845,27 @@ def _server_name(db_path: Path) -> str:
     return "deskfind-" + hashlib.sha1(str(Path(db_path).resolve()).lower().encode()).hexdigest()[:12]
 
 
-def run_tray(db_path: Path, hotkey: str | None = None, background: bool = False, delay: float = 0.0) -> int:
+def tell_running(db_path: Path, message: bytes) -> bool:
+    """Send 'show' or 'quit' to the app already running for this index. False if none is."""
+    probe = QLocalSocket()
+    probe.connectToServer(_server_name(db_path))
+    if not probe.waitForConnected(300):
+        return False
+    probe.write(message)
+    probe.waitForBytesWritten(300)
+    probe.disconnectFromServer()
+    return True
+
+
+def run_tray(db_path: Path, hotkey: str | None = None, background: bool = False, delay: float = 0.0,
+             quit_running: bool = False) -> int:
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("deskfind")
     name = _server_name(db_path)
-    probe = QLocalSocket()
-    probe.connectToServer(name)
-    if probe.waitForConnected(300):                               # already running: show that one
-        probe.write(b"show")
-        probe.waitForBytesWritten(300)
+    if quit_running:                                              # used by the uninstaller and updates
+        return 0 if tell_running(db_path, b"quit") else 1
+    if tell_running(db_path, b"show"):                            # already running: show that one
         return 0
     QLocalServer.removeServer(name)                               # a stale name from a crash
     server = QLocalServer()
@@ -643,9 +881,13 @@ def run_tray(db_path: Path, hotkey: str | None = None, background: bool = False,
     def on_connection():
         sock = server.nextPendingConnection()
         sock.waitForReadyRead(300)
-        if bytes(sock.readAll()) == b"show":
-            tray.window.summon()
+        message = bytes(sock.readAll())
         sock.disconnectFromServer()
+        if message == b"show":
+            tray.window.summon()
+        elif message == b"quit":
+            log.info("asked to quit")
+            tray.quit()
 
     server.newConnection.connect(on_connection)
     if not background:

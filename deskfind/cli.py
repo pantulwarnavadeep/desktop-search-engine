@@ -435,6 +435,9 @@ def cmd_tray(args) -> int:
     from .tray import parse_hotkey, run_tray
     from .watch import log_to_file
 
+    if args.quit:
+        return run_tray(args.db, quit_running=True)
+
     if args.hotkey:
         try:
             parse_hotkey(args.hotkey)
@@ -565,8 +568,15 @@ def cmd_model(args) -> int:
             print("Download the ready-made ONNX model instead:  deskfind model download")
             return 1
     elif args.action == "download":
+        if config.FROZEN and E.model_ready():
+            print("The installed app comes with its search model; nothing to download.")
+            return 0
         print(f"Downloading {config.EMBED_MODEL} (ONNX, about 90 MB) from Hugging Face...", flush=True)
-        E.download()
+        try:
+            E.download()
+        except ImportError:
+            print("Downloading needs huggingface_hub:  pip install huggingface-hub==0.34.3")
+            return 1
     print(f"Model:   {config.EMBED_MODEL}")
     print(f"Folder:  {folder}")
     if E.model_ready():
@@ -634,6 +644,7 @@ def main(argv=None) -> int:
     p.add_argument("--hotkey", help="global shortcut, e.g. alt+space or ctrl+shift+f (remembered)")
     p.add_argument("--background", action="store_true", help="started at login: no window at first")
     p.add_argument("--delay", type=float, default=60.0, help="with --background: seconds before work starts")
+    p.add_argument("--quit", action="store_true", help="close the running tray app")
     p.set_defaults(func=cmd_tray)
 
     p = sub.add_parser("autostart", help="start deskfind when you log in: on | off | status")
