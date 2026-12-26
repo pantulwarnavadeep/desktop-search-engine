@@ -37,6 +37,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 torch = ["sentence-transformers>=3.0", "torch>=2.2"]
+app = ["PySide6-Essentials>=6.7"]
 
 [project.scripts]
 deskfind = "deskfind.cli:main"

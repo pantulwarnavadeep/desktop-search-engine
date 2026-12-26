@@ -117,10 +117,28 @@ It starts only after 10 minutes with no keyboard or mouse input, on mains power,
 | RapidOCR (PaddleOCR, ONNX) | 10/10, 5 s | 0–1/10 |
 | Gemma 4 E4B via LM Studio, RTX 4060 | — | 4–10/10, 17–24 s |
 
+**The desktop app** puts deskfind in the system tray. Press **Alt+Space** anywhere to open a search box, type a question and press Enter. Press Enter again to open the top result. It understands the same follow-ups as `chat` ("only pdfs", "more", "similar to 2", "recent changes"). The same process keeps the index live and runs the idle-time handwriting OCR, so it replaces the separate watcher.
+
+```powershell
+pip install PySide6-Essentials==6.9.1    # Qt for Python (72 MB download)
+python -m deskfind tray                  # or: tray --hotkey ctrl+shift+f (remembered)
+```
+
+| In the search box | |
+|---|---|
+| Enter | search; Enter again opens the highlighted file |
+| Up / Down | move through results |
+| Ctrl+Enter | show the file in File Explorer |
+| Ctrl+S | find copies and versions of it (grouped) |
+| Right-click | open, show in folder, find similar, copy path |
+| Esc, or click elsewhere | hide |
+
+If Alt+Space is taken by another app, it uses Ctrl+Shift+Space and says so. Starting it a second time just opens the first one's box. Measured with a 62,539-file index: ready 3 s after start, 304 MB; the first search takes 0.38 s (it loads the model), later ones about 150 ms. The model is unloaded after 10 idle minutes (460 MB back to 315 MB) and reloads in 0.3 s. The window follows Windows' light or dark mode.
+
 **Start at login** (per user, no admin):
 
 ```powershell
-python -m deskfind autostart on       # adds a "deskfind watcher" entry to Startup apps
+python -m deskfind autostart on       # Startup apps entry: the tray app (or just the watcher without PySide6)
 python -m deskfind autostart status   # is it set up, and is a watcher running now?
 python -m deskfind stop               # stop the running watcher
 python -m deskfind autostart off      # or turn it off in Settings > Apps > Startup
@@ -234,6 +252,7 @@ deskfind/
   search.py        ranking, folder scoping and similar-copy groups
   indexer.py       whole-PC scan, folder tree, move/rename detection, tiers, embeddings
   watch.py         live updates: watcher + on-demand worker process, lock, start at login
+  tray.py          the desktop app: tray icon, Alt+Space search box, watcher in the same process
   ocr.py           scanned PDFs: Windows OCR (printed) and a local vision model (handwriting)
   handwriting.py   the handwriting queue: fewest pages first, every page saved, resumable
   autoocr.py       idle-time handwriting OCR in the watcher; loads/unloads the model in LM Studio
@@ -243,7 +262,7 @@ deskfind/
   embedder.py      MiniLM on ONNX Runtime (or PyTorch), model conversion/download, hashing embedder for tests
   db.py            SQLite schema (roots, folders, files, events, chunks, FTS5, trigram names)
   demo.py          builds the sample student folder used in the demo and tests
-tests/             79 tests; offline, about 15 s
+tests/             89 tests; offline, about 20 s
 ```
 
 ## Tests
@@ -276,9 +295,9 @@ Whole PC, two drives: 62,545 files in 2,834 folders, of which 6,537 documents we
 - Dates are file-system dates. Files from WhatsApp or Google Drive get the download time as their "saved" date.
 - Thresholds were tuned on the demo folder. Build a set of about 20 real queries with known answers and tune against it.
 - All vectors are held in memory (about 100 MB for 50,000 files). Beyond a few hundred thousand files: `MinHashLSH` and an HNSW index (FAISS or sqlite-vec).
-- Changes made while the watcher isn't running are picked up by its catch-up scan at the next start. The first change after an idle period takes a few seconds longer, to start the worker and load the model. Next: a tray icon.
+- Changes made while the watcher isn't running are picked up by its catch-up scan at the next start. The first change after an idle period takes a few seconds longer, to start the worker and load the model.
 - With admin rights, reading the USN change journal would also catch changes made while deskfind was off, even renames, with no rescan. Not done, so deskfind can run as a normal user.
-- Planned: a PySide6 window with a global hotkey, and question answering over the found files with a local LLM.
+- Planned: an installer (PyInstaller + Inno Setup), and question answering over the found files with a local LLM.
 
 ## License
 

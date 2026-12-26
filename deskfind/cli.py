@@ -419,15 +419,53 @@ def cmd_stop(args) -> int:
     return 0
 
 
+def _has_qt() -> bool:
+    try:
+        import PySide6.QtWidgets  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def cmd_tray(args) -> int:
+    """The desktop app: tray icon, search box on a global shortcut, live watcher."""
+    if not _has_qt():
+        print("The tray app needs PySide6:  pip install PySide6-Essentials==6.9.1")
+        return 1
+    from .tray import parse_hotkey, run_tray
+    from .watch import log_to_file
+
+    if args.hotkey:
+        try:
+            parse_hotkey(args.hotkey)
+        except ValueError as err:
+            print(err)
+            return 2
+        db = dbm.connect(args.db)
+        dbm.set_meta(db, "tray_hotkey", args.hotkey.lower())     # remembered for next time
+        db.commit()
+        db.close()
+    log_to_file(args.db)
+    if args.background and NO_CONSOLE:
+        sys.stderr = open(Path(args.db).with_name("watch.err"), "a", encoding="utf-8", buffering=1)
+    return run_tray(args.db, hotkey=args.hotkey, background=args.background,
+                    delay=args.delay if args.background else 0)
+
+
 def cmd_autostart(args) -> int:
     from .watch import InstanceLock, autostart_command, autostart_get, autostart_remove, autostart_set
 
     if sys.platform != "win32":
         print("Start-at-login is only set up automatically on Windows.")
         return 1
+    what = "tray" if _has_qt() else "watch"                  # the app if it can run, else the watcher
     if args.action == "on":
-        autostart_set(autostart_command(args.db))
-        print("The watcher will start 2 minutes after you log in (low priority, no window).")
+        autostart_set(autostart_command(args.db, what))
+        if what == "tray":
+            print("deskfind will start in the tray when you log in: search with its shortcut, files "
+                  "watched in the background (starts working 1 minute after login).")
+        else:
+            print("The watcher will start 2 minutes after you log in (low priority, no window).")
         print("Turn off any time:  python -m deskfind autostart off   (or Settings > Apps > Startup)")
         print(f"Log: {Path(args.db).with_name('watch.log')}")
     elif args.action == "off":
@@ -437,7 +475,7 @@ def cmd_autostart(args) -> int:
     if args.action == "status":
         print(f"Start at login: {'on' if current else 'off'}")
         print(f"Watcher running now: {'yes (pid %s)' % pid if pid else 'no'}")
-        if current and current != autostart_command(args.db):
+        if current and current != autostart_command(args.db, what):
             print("Note: the start-up entry points to another copy; run 'autostart on' to update it.")
     return 0
 
@@ -592,7 +630,13 @@ def main(argv=None) -> int:
     p.add_argument("--delay", type=float, default=120.0, help="with --background: seconds to wait first")
     p.set_defaults(func=cmd_watch)
 
-    p = sub.add_parser("autostart", help="start the watcher when you log in: on | off | status")
+    p = sub.add_parser("tray", help="the desktop app: tray icon + search box on a shortcut (Alt+Space)")
+    p.add_argument("--hotkey", help="global shortcut, e.g. alt+space or ctrl+shift+f (remembered)")
+    p.add_argument("--background", action="store_true", help="started at login: no window at first")
+    p.add_argument("--delay", type=float, default=60.0, help="with --background: seconds before work starts")
+    p.set_defaults(func=cmd_tray)
+
+    p = sub.add_parser("autostart", help="start deskfind when you log in: on | off | status")
     p.add_argument("action", choices=["on", "off", "status"], nargs="?", default="status")
     p.set_defaults(func=cmd_autostart)
 

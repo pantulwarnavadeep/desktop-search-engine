@@ -1,0 +1,654 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Navadeep Pantulwar
+"""The desktop app: a tray icon, a search box on a global shortcut, and the live watcher.
+
+One process does everything:
+  * the search box (Alt+Space by default) asks the same Session as `deskfind chat`, so
+    follow-ups work: "only pdfs", "more", "similar to 2", "recent changes"
+  * searches run on one worker thread, so the window never freezes
+  * the watcher (live updates + idle-time handwriting OCR) runs on its own thread
+  * the search model is unloaded after a few idle minutes and reloads in ~0.3 s
+Starting it a second time just shows the first one's search box.
+"""
+from __future__ import annotations
+
+import ctypes
+import html
+import logging
+import os
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import (QApplication, QFrame, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
+                               QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget)
+
+from . import db as dbm
+from .places import pretty
+
+log = logging.getLogger("deskfind.tray")
+
+DEFAULT_HOTKEY = "alt+space"
+FALLBACK_HOTKEY = "ctrl+shift+space"
+MODEL_IDLE_MINUTES = 10                  # unload the search model after this long without a search
+WM_HOTKEY = 0x0312
+HOTKEY_ID = 0xDF01
+
+
+# --- global shortcut ---------------------------------------------------------------------------
+_MODS = {"alt": 0x1, "ctrl": 0x2, "control": 0x2, "shift": 0x4, "win": 0x8}
+_KEYS = {"space": 0x20, "enter": 0x0D, "tab": 0x09, "backquote": 0xC0, "`": 0xC0}
+_KEYS.update({f"f{i}": 0x6F + i for i in range(1, 25)})
+_KEYS.update({c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz0123456789"})
+
+
+def parse_hotkey(text: str) -> tuple[int, int]:
+    """'alt+space' -> (modifier flags, virtual-key code) for RegisterHotKey."""
+    parts = [p for p in text.lower().replace(" ", "").split("+") if p]
+    mods = [p for p in parts if p in _MODS]
+    keys = [p for p in parts if p not in _MODS]
+    if not mods or len(keys) != 1 or keys[0] not in _KEYS:
+        raise ValueError(f"not a shortcut I can register: {text!r} (try e.g. alt+space, ctrl+shift+f)")
+    flags = 0
+    for m in mods:
+        flags |= _MODS[m]
+    return flags, _KEYS[keys[0]]
+
+
+def hotkey_label(text: str) -> str:
+    return "+".join(p.capitalize() if len(p) > 1 else p.upper() for p in text.lower().split("+"))
+
+
+def register_hotkey(hwnd: int, text: str) -> bool:
+    if sys.platform != "win32":
+        return False
+    mods, vk = parse_hotkey(text)
+    user32 = ctypes.windll.user32
+    user32.UnregisterHotKey(ctypes.c_void_p(hwnd), HOTKEY_ID)
+    return bool(user32.RegisterHotKey(ctypes.c_void_p(hwnd), HOTKEY_ID, mods | 0x4000, vk))   # 0x4000: no repeat
+
+
+# --- the search engine on its own thread ---------------------------------------------------------
+class Engine(QObject):
+    """Owns the Session. Every call runs on one worker thread; answers come back as signals."""
+
+    replied = Signal(int, object)        # request id, Reply (or an Exception)
+    status = Signal(str)
+
+    def __init__(self, db_path: Path, sync: bool = False, session_factory=None):
+        super().__init__()
+        self.db_path = Path(db_path)
+        self._pool = None if sync else ThreadPoolExecutor(1, thread_name_prefix="deskfind-search")
+        self._factory = session_factory
+        self.session = None
+        self.last_used = time.time()
+        self._next = 0
+
+    def _submit(self, fn, *args) -> None:
+        if self._pool is None:
+            fn(*args)
+        else:
+            self._pool.submit(fn, *args)
+
+    def start(self) -> None:
+        self._submit(self._load)
+
+    def _load(self) -> None:
+        if self.session is not None:
+            return
+        try:
+            if self._factory:
+                self.session = self._factory()
+            else:
+                from .search import Searcher
+                from .session import Session
+
+                self.session = Session(Searcher(dbm.connect(self.db_path)))
+            self.status.emit(f"{self.session.searcher.n:,} files indexed")
+        except Exception as err:                                  # e.g. no index yet
+            log.exception("could not load the index")
+            self.status.emit(f"Could not load the index: {err}")
+
+    def ask(self, text: str) -> int:
+        self._next += 1
+        self._submit(self._run, self._next, text)
+        return self._next
+
+    def _run(self, request: int, text: str) -> None:
+        self.last_used = time.time()
+        self._load()
+        try:
+            reply = self.session.handle(text) if self.session else RuntimeError("no index loaded")
+        except Exception as err:
+            log.exception("search failed: %s", text)
+            reply = err
+        self.replied.emit(request, reply)
+
+    def release_model_if_idle(self, minutes: float = MODEL_IDLE_MINUTES) -> None:
+        if self.session and time.time() - self.last_used > minutes * 60:
+            embedder = self.session.searcher.embedder
+            if getattr(embedder, "loaded", False):
+                self._submit(embedder.release)
+                log.info("search model unloaded after %d idle minutes", minutes)
+
+    def shutdown(self) -> None:
+        if self._pool:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+
+
+# --- the search window -------------------------------------------------------------------------
+def _when(ts: float | None) -> str:
+    return datetime.fromtimestamp(ts).strftime("%d %b %Y") if ts else ""
+
+
+def _size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return ""
+
+
+NOTES = {"handwritten": "handwritten scan: found by name and date until OCR reads it",
+         "ocr": "text read by OCR", "transcript": "handwriting transcript",
+         "cloud": "online-only file: name and date only", "secret": "not read (looks private)"}
+
+
+def dark_mode() -> bool:
+    try:
+        return QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
+    except Exception:
+        return False
+
+
+def stylesheet(dark: bool) -> str:
+    c = (dict(bg="#1f1f1f", panel="#2a2a2a", text="#f2f2f2", dim="#a6a6a6", line="#3a3a3a", sel="#0b5cad",
+              accent="#4ea1ff") if dark else
+         dict(bg="#ffffff", panel="#f5f5f5", text="#1b1b1b", dim="#666666", line="#dcdcdc", sel="#cfe3ff",
+              accent="#0a64c8"))
+    return f"""
+    #panel {{ background: {c['bg']}; border: 1px solid {c['line']}; border-radius: 10px; }}
+    QLineEdit {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['line']}; border-radius: 8px;
+                 padding: 10px 12px; font-size: 17px; selection-background-color: {c['sel']}; }}
+    QLineEdit:focus {{ border-color: {c['accent']}; }}
+    QLabel {{ color: {c['dim']}; }}
+    QListWidget {{ background: transparent; border: none; outline: none; color: {c['text']}; }}
+    QListWidget::item {{ border-radius: 6px; margin: 1px 0; }}
+    QListWidget::item:selected {{ background: {c['sel']}; }}
+    QListWidget::item:hover:!selected {{ background: {c['panel']}; }}
+    """, c
+
+
+class SearchWindow(QWidget):
+    """A Spotlight-style box: type, Enter to search, Enter again to open."""
+
+    def __init__(self, engine: Engine, hotkey: str = DEFAULT_HOTKEY):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint)
+        self.engine = engine
+        self.hotkey = hotkey
+        self._pending = None
+        self._last_text = None
+        self._hide_after = False
+        self.setWindowTitle("deskfind")
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        css, self.colors = stylesheet(dark_mode())
+        self.setStyleSheet(css)
+
+        panel = QFrame(self, objectName="panel")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(panel)
+        box = self._box = QVBoxLayout(panel)
+        box.setContentsMargins(12, 12, 12, 10)
+        box.setSpacing(8)
+        self.input = QLineEdit(placeholderText="Ask for a file, e.g. last lab manual I saved in nov")
+        self.input.returnPressed.connect(self._enter)
+        self.input.installEventFilter(self)
+        self.info = QLabel(wordWrap=True)
+        self.info.setTextFormat(Qt.RichText)
+        self.info.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)   # never soak up spare height
+        self.list = QListWidget()
+        self.list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.itemActivated.connect(lambda item: self.act("open"))
+        self.list.installEventFilter(self)
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._menu)
+        self.footer = QLabel(textFormat=Qt.RichText)
+        self.footer.setStyleSheet("font-size: 11px;")
+        for w in (self.input, self.info, self.list, self.footer):
+            box.addWidget(w)
+        self.list.hide()
+        self.info.hide()
+        self._base = "Loading the index..."
+        self.set_status(self._base)
+        self.resize(760, 120)
+        # Queued: an answer is handled after ask() has returned and recorded which request it is.
+        engine.replied.connect(self._show_reply, Qt.QueuedConnection)
+        engine.status.connect(self._set_base, Qt.QueuedConnection)
+        self.winId()                                              # a real window handle for the hotkey
+        self._round_corners()
+
+    # -- placement and focus ---------------------------------------------------------
+    def _round_corners(self) -> None:
+        if sys.platform == "win32":                               # Windows 11: native rounded corners
+            pref = ctypes.c_int(2)
+            try:
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(int(self.winId())), 33,
+                                                           ctypes.byref(pref), ctypes.sizeof(pref))
+            except Exception:
+                pass
+
+    def summon(self) -> None:
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        area = screen.availableGeometry()
+        self.move(area.x() + (area.width() - self.width()) // 2, area.y() + area.height() // 5)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if sys.platform == "win32":
+            ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(int(self.winId())))
+        self.input.setFocus()
+        self.input.selectAll()
+
+    def toggle(self) -> None:
+        if self.isVisible() and self.isActiveWindow():
+            self.hide()
+        else:
+            self.summon()
+
+    def nativeEvent(self, event_type, message):
+        if sys.platform == "win32" and bytes(event_type) == b"windows_generic_MSG":
+            from ctypes import wintypes
+
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
+                self.toggle()
+                return True, 0
+        return super().nativeEvent(event_type, message)
+
+    def changeEvent(self, event) -> None:
+        if event.type() == QEvent.ActivationChange and not self.isActiveWindow() and self.isVisible():
+            QTimer.singleShot(150, self._hide_if_inactive)       # clicked elsewhere: get out of the way
+        super().changeEvent(event)
+
+    def _hide_if_inactive(self) -> None:
+        if not self.isActiveWindow() and not QApplication.activePopupWidget():
+            self.hide()
+
+    # -- keys ----------------------------------------------------------------------
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() != QEvent.KeyPress:
+            return False
+        key, mods = event.key(), event.modifiers()
+        if key == Qt.Key_Escape:
+            self.hide()
+            return True
+        if key in (Qt.Key_Return, Qt.Key_Enter) and mods & Qt.ControlModifier:
+            self.act("reveal")
+            return True
+        if key == Qt.Key_S and mods & Qt.ControlModifier:
+            self.act("similar")
+            return True
+        if obj is self.input and key in (Qt.Key_Down, Qt.Key_Up):
+            self._step(1 if key == Qt.Key_Down else -1)
+            return True
+        if obj is self.list and event.text().isprintable() and event.text() and not mods & Qt.ControlModifier:
+            self.input.setFocus()                                 # typing while the list has focus
+            self.input.keyPressEvent(event)
+            return True
+        return False
+
+    def _step(self, delta: int) -> None:
+        rows = [i for i in range(self.list.count()) if self.list.item(i).data(Qt.UserRole)]
+        if not rows:
+            return
+        current = self.list.currentRow()
+        later = [r for r in rows if (r > current if delta > 0 else r < current)]
+        target = (later[0] if delta > 0 else later[-1]) if later else current
+        if target in rows:
+            self.list.setCurrentRow(target)
+
+    # -- asking ----------------------------------------------------------------------
+    def _enter(self) -> None:
+        text = self.input.text().strip()
+        if not text:
+            return
+        if text == self._last_text and self.selected():
+            self.act("open")                                      # Enter again opens the highlighted file
+            return
+        self.search(text)
+
+    def search(self, text: str) -> None:
+        self._last_text = text
+        self.set_status("Searching...")
+        self._hide_after = False
+        self._pending = self.engine.ask(text)
+
+    def selected(self) -> int | None:
+        item = self.list.currentItem()
+        return item.data(Qt.UserRole) if item else None
+
+    def act(self, action: str) -> None:
+        n = self.selected()
+        if not n:
+            return
+        command = {"open": f"open {n}", "reveal": f"show {n} in folder", "similar": f"similar to {n}"}[action]
+        self._hide_after = action in ("open", "reveal")
+        if action == "similar":
+            self.input.setText(f"similar to {n}")
+            self._last_text = self.input.text()
+            self.set_status("Looking for copies and versions...")
+        self._pending = self.engine.ask(command)
+
+    def _menu(self, pos) -> None:
+        if not self.selected():
+            return
+        menu = QMenu(self)
+        for label, action in (("Open\tEnter", "open"), ("Show in folder\tCtrl+Enter", "reveal"),
+                              ("Find similar copies\tCtrl+S", "similar")):
+            menu.addAction(label, lambda a=action: self.act(a))
+        item = self.list.currentItem()
+        menu.addAction("Copy path", lambda: QGuiApplication.clipboard().setText(item.data(Qt.UserRole + 1)))
+        menu.exec(self.list.mapToGlobal(pos))
+
+    # -- showing answers --------------------------------------------------------------
+    def set_status(self, text: str) -> None:
+        self.footer.setText(f"{html.escape(text)} &nbsp;·&nbsp; Enter open &nbsp;·&nbsp; Ctrl+Enter show in folder"
+                            f" &nbsp;·&nbsp; Ctrl+S similar &nbsp;·&nbsp; Esc close")
+
+    def _set_base(self, text: str) -> None:
+        self._base = text                                         # e.g. "62,545 files indexed"
+        self.set_status(text)
+
+    def _show_reply(self, request: int, reply) -> None:
+        if request != self._pending:                              # an older search finished late
+            return
+        self.set_status(self._base)
+        if isinstance(reply, Exception):
+            self._message(f"Something went wrong: {reply}")
+            return
+        if reply.kind == "results":
+            self._results(reply)
+        elif reply.kind == "similar":
+            self._similar(reply)
+        elif reply.kind == "message":
+            if self._hide_after and not reply.text.startswith(("File no longer", "Could not", "There is no")):
+                self.hide()
+                return
+            self._message(reply.text)
+        self._fit()
+
+    def _message(self, text: str) -> None:
+        self.list.clear()
+        self.list.hide()
+        self.info.setText(f"<pre style='font-family: Consolas, monospace; font-size: 12px;'>{html.escape(text)}</pre>")
+        self.info.show()
+        self._fit()
+
+    def _results(self, reply) -> None:
+        pq, out = reply.query, reply.outcome
+        if not reply.offset:
+            self.list.clear()
+        understood = pq.describe().replace(" [rules]", "").replace(" [llm]", "")
+        lines = [f"Understood: {html.escape(understood)}"] + [f"note: {html.escape(n)}" for n in pq.notes]
+        results = out.results or out.outside
+        if not results:
+            lines.append(f"<b>No files match.</b> {out.total:,} files indexed." if out.total else "<b>No files match.</b>")
+        elif out.outside and not out.results:
+            lines.append("<b>Nothing saved at that time.</b> Closest match saved at another time:")
+        elif out.weak:
+            lines.append("No strong match. Closest files:")
+        self.info.setText("<br>".join(lines))
+        self.info.show()
+        for n, r in enumerate(results, start=reply.offset + 1):
+            stamp = (f"added {_when(r.arrived)}" if pq.time_field == "arrived" and r.arrived
+                     else f"saved {_when(r.modified)}")
+            extra = []
+            if r.copies:
+                extra.append(f"+{len(r.copies)} exact cop{'y' if len(r.copies) == 1 else 'ies'}")
+            if r.more_in_folder:
+                extra.append(f"+{r.more_in_folder} more in this folder")
+            if r.status in NOTES:
+                extra.append(NOTES[r.status])
+            self._add(n, r, f"{stamp} · {_size(r.size)}", r.snippet or "", extra)
+        self._select_first()
+
+    def _similar(self, reply) -> None:
+        s = reply.similar
+        self.list.clear()
+        self.info.setText(f"Similar to: <b>{html.escape(s.target.name)}</b> &nbsp;"
+                          f"<span>{html.escape(pretty(str(Path(s.target.path).parent)))}</span>")
+        self.info.show()
+        if not s.groups:
+            self.info.setText(self.info.text() + "<br><b>No similar files found.</b>")
+        n = 0
+        for group, items in s.groups.items():
+            header = QListWidgetItem(f"{group}  ({len(items)})")
+            header.setFlags(Qt.NoItemFlags)
+            font = header.font()
+            font.setBold(True)
+            header.setFont(font)
+            header.setForeground(QColor(self.colors["accent"]))
+            self.list.addItem(header)
+            for r in items:
+                n += 1
+                self._add(n, r, f"{(r.similarity or 0) * 100:.0f}% similar · saved {_when(r.modified)}", "", [])
+        self._select_first()
+
+    def _elide(self, text: str, px: int = 12, mode=Qt.ElideRight, italic: bool = False) -> str:
+        """Shorten to the row width with '…' (rich-text labels don't do it themselves)."""
+        font = QFont(self.font())
+        font.setPixelSize(px)
+        font.setItalic(italic)
+        return QFontMetrics(font).elidedText(" ".join(text.split()), mode, self.ROW_TEXT_PX)
+
+    ROW_TEXT_PX = 690
+
+    def _add(self, n: int, r, meta: str, snippet: str, extra: list[str]) -> None:
+        c = self.colors
+        folder = self._elide(pretty(str(Path(r.path).parent)), mode=Qt.ElideMiddle)
+        body = (f"<div style='color:{c['text']}; font-size: 14px;'><b>{html.escape(r.name)}</b>"
+                f" <span style='color:{c['dim']}; font-size: 12px;'>&nbsp;{html.escape(meta)}</span></div>"
+                f"<div style='color:{c['dim']}; font-size: 12px;'>{html.escape(folder)}</div>")
+        if snippet:
+            snippet = self._elide(snippet, italic=True)
+            body += f"<div style='color:{c['dim']}; font-size: 12px;'><i>{html.escape(snippet)}</i></div>"
+        if extra:
+            body += f"<div style='color:{c['accent']}; font-size: 11px;'>{html.escape(' · '.join(extra))}</div>"
+        label = QLabel(body)
+        label.setTextFormat(Qt.RichText)
+        label.setContentsMargins(8, 5, 8, 5)
+        label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        item = QListWidgetItem()
+        item.setData(Qt.UserRole, n)
+        item.setData(Qt.UserRole + 1, r.path)
+        item.setToolTip(r.path)
+        item.setSizeHint(label.sizeHint())
+        self.list.addItem(item)
+        self.list.setItemWidget(item, label)
+
+    def _select_first(self) -> None:
+        self.list.setVisible(self.list.count() > 0)
+        for i in range(self.list.count()):
+            if self.list.item(i).data(Qt.UserRole):
+                self.list.setCurrentRow(i)
+                break
+
+    def _fit(self) -> None:
+        rows = sum(self.list.sizeHintForRow(i) if self.list.itemWidget(self.list.item(i)) is None
+                   else self.list.item(i).sizeHint().height() for i in range(self.list.count()))
+        self.list.setFixedHeight(min(rows + 6, 460) if self.list.count() else 0)
+        for layout in (self._box, self.layout()):                 # recompute, or the old minimum height sticks
+            layout.invalidate()
+            layout.activate()
+        self.resize(760, self.sizeHint().height())
+
+
+# --- the tray icon -----------------------------------------------------------------------------
+def make_icon(color: str = "#0a64c8") -> QIcon:
+    pix = QPixmap(64, 64)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(QPen(QColor(color), 8, Qt.SolidLine, Qt.RoundCap))
+    p.drawEllipse(8, 8, 34, 34)
+    p.drawLine(38, 38, 56, 56)
+    p.end()
+    return QIcon(pix)
+
+
+class TrayApp(QObject):
+    def __init__(self, app: QApplication, db_path: Path, hotkey: str, background: bool, delay: float):
+        super().__init__()
+        self.app, self.db_path, self.background = app, Path(db_path), background
+        self.engine = Engine(self.db_path)
+        self.window = SearchWindow(self.engine)
+        self.watcher = None
+        self.tray = QSystemTrayIcon(make_icon(), self.app)
+        self.hotkey = self._claim_hotkey(hotkey)
+        self.window.hotkey = self.hotkey
+        self.tray.setToolTip(f"deskfind: press {hotkey_label(self.hotkey)} to search" if self.hotkey
+                             else "deskfind: click to search")
+        self.tray.activated.connect(self._clicked)
+        self.tray.setContextMenu(self._build_menu())
+        self.tray.show()
+        self._idle = QTimer(self, interval=60_000, timeout=self.engine.release_model_if_idle)
+        self._idle.start()
+        QTimer.singleShot(int(delay * 1000), self._start_work)    # at login: let Windows settle first
+
+    def _claim_hotkey(self, wanted: str) -> str | None:
+        hwnd = int(self.window.winId())
+        for candidate in dict.fromkeys([wanted, FALLBACK_HOTKEY]):
+            try:
+                if register_hotkey(hwnd, candidate):
+                    if candidate != wanted:
+                        self.tray.showMessage("deskfind", f"{hotkey_label(wanted)} is taken by another app; "
+                                              f"using {hotkey_label(candidate)} instead.")
+                    log.info("search shortcut: %s", candidate)
+                    return candidate
+            except ValueError as err:
+                log.warning("%s", err)
+        log.warning("no global shortcut could be registered; use the tray icon")
+        return None
+
+    def _build_menu(self) -> QMenu:
+        menu = QMenu()
+        label = f"Search\t{hotkey_label(self.hotkey)}" if self.hotkey else "Search"
+        menu.addAction(label, self.window.summon)
+        menu.addAction("Recent changes", self._recent)
+        menu.addSeparator()
+        self.watch_state = menu.addAction("Watching: starting...")
+        self.watch_state.setEnabled(False)
+        self.autostart = QAction("Start with Windows", menu, checkable=True)
+        self.autostart.setChecked(self._autostart_is_tray())
+        self.autostart.toggled.connect(self._set_autostart)
+        menu.addAction(self.autostart)
+        menu.addAction("Open log", lambda: os.startfile(self.db_path.with_name("watch.log"))
+                       if sys.platform == "win32" else None)
+        menu.addSeparator()
+        menu.addAction("Quit", self.quit)
+        return menu
+
+    def _clicked(self, reason) -> None:
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self.window.toggle()
+
+    def _recent(self) -> None:
+        self.window.summon()
+        self.window.input.setText("recent changes")
+        self.window.search("recent changes")
+
+    # -- background work ---------------------------------------------------------------
+    def _start_work(self) -> None:
+        self.engine.start()
+        from .watch import InstanceLock, Watcher
+
+        pid = InstanceLock(self.db_path).holder_pid()
+        if pid:
+            self.watch_state.setText(f"Watching: done by another deskfind (pid {pid})")
+            return
+        db = dbm.connect(self.db_path)
+        roots = dbm.roots(db)
+        db.close()
+        if not roots:
+            self.watch_state.setText("Watching: nothing indexed yet (run 'deskfind index --pc')")
+            return
+        self.watcher = Watcher(self.db_path, background=True)
+        self.watcher.start()
+        self.watch_state.setText("Watching: " + ", ".join(roots))
+
+    # -- start with Windows ------------------------------------------------------------
+    def _autostart_is_tray(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        from .watch import autostart_get
+
+        return " 'tray'" in (autostart_get() or "")
+
+    def _set_autostart(self, on: bool) -> None:
+        from .watch import autostart_command, autostart_remove, autostart_set
+
+        if on:
+            autostart_set(autostart_command(self.db_path, "tray"))
+        else:
+            autostart_remove()
+
+    def quit(self) -> None:
+        self.tray.hide()
+        self.window.hide()
+        self.engine.shutdown()
+        if self.watcher:
+            threading.Thread(target=self.watcher.stop, daemon=True).start()
+            QTimer.singleShot(3000, self.app.quit)                # give it a moment to close the worker
+        else:
+            self.app.quit()
+
+
+# --- one instance per index --------------------------------------------------------------------
+def _server_name(db_path: Path) -> str:
+    import hashlib
+
+    return "deskfind-" + hashlib.sha1(str(Path(db_path).resolve()).lower().encode()).hexdigest()[:12]
+
+
+def run_tray(db_path: Path, hotkey: str | None = None, background: bool = False, delay: float = 0.0) -> int:
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setQuitOnLastWindowClosed(False)
+    app.setApplicationName("deskfind")
+    name = _server_name(db_path)
+    probe = QLocalSocket()
+    probe.connectToServer(name)
+    if probe.waitForConnected(300):                               # already running: show that one
+        probe.write(b"show")
+        probe.waitForBytesWritten(300)
+        return 0
+    QLocalServer.removeServer(name)                               # a stale name from a crash
+    server = QLocalServer()
+    server.listen(name)
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        log.warning("no system tray available")
+    if hotkey is None:
+        db = dbm.connect(db_path)
+        hotkey = dbm.get_meta(db, "tray_hotkey") or DEFAULT_HOTKEY
+        db.close()
+    tray = TrayApp(app, db_path, hotkey, background, delay)
+
+    def on_connection():
+        sock = server.nextPendingConnection()
+        sock.waitForReadyRead(300)
+        if bytes(sock.readAll()) == b"show":
+            tray.window.summon()
+        sock.disconnectFromServer()
+
+    server.newConnection.connect(on_connection)
+    if not background:
+        QTimer.singleShot(0, tray.window.summon)
+    log.info("tray started (pid %s)", os.getpid())
+    return app.exec()

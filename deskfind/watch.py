@@ -354,13 +354,16 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "deskfind watcher"
 
 
-def autostart_command(db_path: Path) -> str:
-    """pythonw (no console window) + this checkout on sys.path, so no install is needed."""
+def autostart_command(db_path: Path, command: str = "watch") -> str:
+    """pythonw (no console window) + this checkout on sys.path, so no install is needed.
+
+    command: 'tray' (the app: search box + watcher) or 'watch' (the watcher alone).
+    """
     exe = Path(sys.executable)
     pyw = exe.with_name("pythonw.exe") if exe.with_name("pythonw.exe").exists() else exe
     pkg_parent = str(Path(__file__).resolve().parents[1])
     code = (f"import sys; sys.path.insert(0, {pkg_parent!r}); from deskfind.cli import main; "
-            f"main(['--db', {str(db_path)!r}, 'watch', '--background'])")
+            f"main(['--db', {str(db_path)!r}, {command!r}, '--background'])")
     return f'"{pyw}" -c "{code}"'
 
 
