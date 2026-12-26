@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Navadeep Pantulwar
 """Build a small, realistic student folder to try deskfind on (no personal data).
 
 The traps are deliberate:

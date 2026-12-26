@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Navadeep Pantulwar
 """Walk folders, extract text, fingerprint and embed changed files, drop deleted ones."""
 from __future__ import annotations
 

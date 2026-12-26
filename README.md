@@ -184,4 +184,8 @@ The tests build the demo folder in a temp directory and index it with the offlin
 
 ## License
 
-[MIT](LICENSE) © 2026 Navadeep Pantulwar
+Copyright (C) 2026 Navadeep Pantulwar
+
+deskfind is free software, licensed under the [GNU Affero General Public License v3.0 or later](LICENSE).
+You may use, study, change and share it. If you distribute it, or let others use a modified version
+over a network, you must publish the complete source code of your version under the same license.

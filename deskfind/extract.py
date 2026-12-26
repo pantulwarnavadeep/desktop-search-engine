@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Navadeep Pantulwar
 """Turn files into plain text. Every extractor may raise; the indexer records the error."""
 from __future__ import annotations
 

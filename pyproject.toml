@@ -7,7 +7,7 @@ name = "deskfind"
 version = "0.1.0"
 description = "Ask for files on your computer in plain English and find their copies and versions."
 readme = "README.md"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
 authors = [{ name = "Navadeep Pantulwar" }]
 requires-python = ">=3.10"

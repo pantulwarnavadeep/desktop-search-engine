@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Navadeep Pantulwar
 """Fingerprints that let us recognise the same document in different disguises.
 
 byte_hash  -> identical file (a copy in Downloads)

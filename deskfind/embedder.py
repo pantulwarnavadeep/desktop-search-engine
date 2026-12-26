@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Navadeep Pantulwar
 """Text -> meaning vectors. MiniLM by default; a tiny hashing embedder for tests/offline."""
 from __future__ import annotations
 

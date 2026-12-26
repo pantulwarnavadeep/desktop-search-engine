@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Navadeep Pantulwar
 """SQLite storage: file metadata + fingerprints, chunk embeddings and a full-text index."""
 from __future__ import annotations
 

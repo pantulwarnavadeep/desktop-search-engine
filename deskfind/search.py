@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Navadeep Pantulwar
 """Ranking ("find the last lab manual in Nov") and similar-copy detection."""
 from __future__ import annotations
 

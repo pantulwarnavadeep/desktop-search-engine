@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Navadeep Pantulwar
 """Central settings: paths, file types, folders to skip and ranking thresholds."""
 from __future__ import annotations
 

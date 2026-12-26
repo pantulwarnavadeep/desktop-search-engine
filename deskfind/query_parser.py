@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Navadeep Pantulwar
 """Understand a request like "find the last lab manual I saved in nov".
 
 Output is a ParsedQuery: what to do (find / similar / open ...), the topic,
