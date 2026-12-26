@@ -271,11 +271,26 @@ def _parse_places(q: str, pq: ParsedQuery) -> str:
     return q
 
 
+# Ordinary words that also name a file type: "photos on desktop" is a type,
+# "docker notes on building images" is a topic.
+GENERIC_TYPES = {"image", "video", "audio", "archive", "installer"}
+
+
+def _used_as_topic(q: str, m: re.Match) -> bool:
+    if m.group(0).lstrip().startswith("."):               # ".jpg" is always a type
+        return False
+    before = re.findall(r"[a-z0-9+#]+", q[: m.start()])
+    return bool(before) and before[-1] not in FILLER and before[-1] not in {
+        "my", "the", "all", "some", "any", "those", "these", "find", "show", "list", "get", "open", "new"}
+
+
 def _parse_types(q: str, pq: ParsedQuery) -> str:
     labels = []
     for pattern, label in TYPE_PATTERNS:
         m = re.search(pattern, q)
         if m:
+            if label in GENERIC_TYPES and _used_as_topic(q, m):
+                continue
             labels.append(label)
             q = re.sub(pattern, " ", q)
     if labels:
@@ -359,7 +374,7 @@ def parse_query(query: str, now: datetime | None = None) -> ParsedQuery:
         pq.sort = "oldest"
 
     pq.topic = _topic(q)
-    if pq.exts:                                   # "python notebook": python just restates the type
+    if pq.exts and not set(pq.type_label.split("/")) & GENERIC_TYPES:   # "python notebook": restates the type
         pq.topic = " ".join(t for t in pq.topic.split() if t not in TYPE_HINT_WORDS)
     if pq.action == "find" and not pq.topic and re.match(r"^(only|just|filter|now|and|but)\b", q.strip()):
         pq.action = "refine"

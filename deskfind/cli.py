@@ -88,6 +88,11 @@ def render_results(reply: Reply) -> str:
                            f"keyword {r.keyword:.2f})", "2"))
         if r.status in {"cloud", "too_big", "error", "empty", "binary", "secret"}:
             lines.append(c(f"    [{r.status}: name/date only, content not read]", "33"))
+        elif r.status == "handwritten":
+            lines.append(c("    [handwritten scan: name/date only until you run 'deskfind ocr']", "33"))
+        elif r.status in {"ocr", "transcript"}:
+            how = "OCR" if r.status == "ocr" else "handwriting transcript"
+            lines.append(c(f"    [text from {how}; may contain recognition errors]", "2"))
     lines.append(c("\nTry: 'find similar copies of it', 'open 1', 'show it in folder', 'more'", "2"))
     return "\n".join(lines)
 
@@ -204,6 +209,73 @@ def cmd_exclude(args) -> int:
     dbm.bump_version(db)
     db.commit()
     print(f"Excluded {len(added)} folder(s); removed {dropped:,} files from the index.")
+    return 0
+
+
+def cmd_ocr(args) -> int:
+    """Transcribe handwritten scans with a local vision model (LM Studio / Ollama)."""
+    import time
+
+    from . import ocr
+
+    db = dbm.connect(args.db)
+    queue = db.execute("SELECT id, path, byte_hash FROM files WHERE status = 'handwritten' "
+                       "ORDER BY modified DESC").fetchall()
+    done = db.execute("SELECT COUNT(*) FROM files WHERE status IN ('ocr', 'transcript')").fetchone()[0]
+    print(f"Scanned PDFs already readable: {done}.  Handwritten scans waiting: {len(queue)}.")
+    if args.list or not queue:
+        for _, path, _ in queue:
+            print(f"  {pretty(path)}")
+        return 0
+    url = args.url or dbm.get_meta(db, "vision_url") or config.VISION_URL
+    models = ocr.vision_models(url)
+    if not models:
+        print(f"\nNo vision model is being served at {url}. Start one locally, e.g. with LM Studio:")
+        print("  lms server start")
+        print("  lms load google/gemma-4-e4b --gpu max     (any model that accepts images)")
+        print("or Ollama:  ollama pull gemma3:4b   then   deskfind ocr --url http://localhost:11434/v1")
+        return 1
+    model = args.model or dbm.get_meta(db, "vision_model")
+    if model not in models:
+        model = models[0]
+    dbm.set_meta(db, "vision_url", url)
+    dbm.set_meta(db, "vision_model", model)
+    db.commit()
+    print(f"Transcribing with {model} at {url} (nothing leaves this computer).\n")
+    roots = dbm.roots(db)
+    have = dbm.transcripts(db)
+    done: list[str] = []
+    for n, (fid, path, byte_hash) in enumerate(queue[: args.limit], 1):
+        print(f"[{n}/{min(len(queue), args.limit)}] {pretty(path)}")
+        if byte_hash in have:                               # transcribed before (e.g. a copy)
+            done.append(path)
+            print("    already transcribed")
+            continue
+        started = time.time()
+        try:
+            text = ocr.transcribe_pdf(Path(path), url, model, args.pages,
+                                      progress=lambda k, total: print(f"\r    page {k}/{total}", end="", flush=True))
+        except ocr.LowMemory as err:
+            print(f"\n    Stopping: {err}. Close some apps (or unload other models) and run "
+                  "'deskfind ocr' again; finished files are kept.")
+            break
+        except Exception as err:
+            print(f"\n    failed: {err}")
+            continue
+        if not text.strip():
+            print("\n    no text found")
+            continue
+        dbm.save_transcript(db, byte_hash, f"vision:{model}", text)   # kept even if we stop now
+        db.commit()
+        have[byte_hash] = (model, text)
+        done.append(path)
+        print(f"\n    {len(text.split()):,} words in {time.time() - started:.0f}s")
+    if done:
+        # Index once at the end, so the embedding model is not loaded while the vision
+        # model is still busy (both together need a lot of memory).
+        print(f"\nIndexing {len(done)} transcribed file(s)...", flush=True)
+        index_roots(db, roots, only=sorted({str(Path(p).parent) for p in done}), force=done)
+        print("Done. These files are now searchable by what is written in them.")
     return 0
 
 
@@ -395,6 +467,14 @@ def main(argv=None) -> int:
     p.add_argument("folders", nargs="*")
     p.add_argument("--remove", action="store_true")
     p.set_defaults(func=cmd_exclude)
+
+    p = sub.add_parser("ocr", help="read handwritten scans with a local vision model (LM Studio/Ollama)")
+    p.add_argument("--list", action="store_true", help="only list the scans waiting")
+    p.add_argument("--url", help=f"OpenAI-compatible server (default {config.VISION_URL})")
+    p.add_argument("--model", help="model id (default: the first one served)")
+    p.add_argument("--limit", type=int, default=1000, help="at most this many files")
+    p.add_argument("--pages", type=int, default=config.VISION_MAX_PAGES, help="pages per file")
+    p.set_defaults(func=cmd_ocr)
 
     p = sub.add_parser("recent", help="recently added, moved, renamed and deleted files")
     p.add_argument("--limit", type=int, default=25)

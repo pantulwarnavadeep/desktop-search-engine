@@ -9,3 +9,12 @@ python-docx==1.2.0
 python-pptx==1.0.2
 openpyxl==3.1.5
 watchdog==6.0.0
+psutil==7.1.2
+# Windows built-in OCR for scanned PDFs (no model download)
+winrt-runtime==3.2.1; sys_platform == "win32"
+winrt-Windows.Media.Ocr==3.2.1; sys_platform == "win32"
+winrt-Windows.Graphics.Imaging==3.2.1; sys_platform == "win32"
+winrt-Windows.Storage.Streams==3.2.1; sys_platform == "win32"
+winrt-Windows.Globalization==3.2.1; sys_platform == "win32"
+winrt-Windows.Foundation==3.2.1; sys_platform == "win32"
+winrt-Windows.Foundation.Collections==3.2.1; sys_platform == "win32"

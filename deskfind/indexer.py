@@ -179,7 +179,12 @@ def _names_folders(path: str) -> str:
 
 
 # --- building records -------------------------------------------------------------------------
-def _prepare(item: Item, root: str, arrived, include_arrived: bool):
+PDF_STATUS = {"text": "ok", "ocr": "ocr", "transcript": "transcript", "handwritten": "handwritten",
+              "scanned": "ok"}
+OCR_VERSION = "1"                # bump to give scanned PDFs another try with a better OCR
+
+
+def _prepare(item: Item, root: str, arrived, include_arrived: bool, transcripts: dict | None = None):
     path = Path(item.path)
     st = item.st
     rec = {
@@ -198,14 +203,22 @@ def _prepare(item: Item, root: str, arrived, include_arrived: bool):
         else:
             try:
                 rec["byte_hash"] = file_sha256(path)
-                text = extract_text(path)[: config.MAX_TEXT_CHARS]
+                if item.ext == ".pdf":
+                    from .ocr import read_pdf
+
+                    saved = (transcripts or {}).get(rec["byte_hash"])
+                    text, kind = read_pdf(path, saved[1] if saved else None)
+                    rec["status"] = PDF_STATUS[kind]
+                else:
+                    text = extract_text(path)
+                text = text[: config.MAX_TEXT_CHARS]
             except NotText:
                 rec["status"] = "binary"
             except Exception as err:                 # corrupt, locked, password-protected...
                 rec["status"] = "error"
                 rec["error"] = f"{type(err).__name__}: {err}"[:300]
         ws = words(text)
-        if rec["status"] == "ok" and not ws:
+        if rec["status"] in ("ok", "ocr", "transcript") and not ws:
             rec["status"] = "empty"                  # e.g. a scanned PDF (needs OCR)
         rec["word_count"] = len(ws)
         rec["text_hash"] = text_hash(ws)
@@ -261,7 +274,7 @@ def _root_for(path: str, roots: list[str]) -> str | None:
 
 
 # --- main entry -------------------------------------------------------------------------------
-def index_roots(db, roots, embedder=None, rebuild=False, progress=None, only=None) -> IndexStats:
+def index_roots(db, roots, embedder=None, rebuild=False, progress=None, only=None, force=None) -> IndexStats:
     """Scan `roots` (or only the folders in `only`, each inside one of the roots).
 
     All scopes are walked first and compared in one pass, so a file dragged from one
@@ -284,11 +297,21 @@ def index_roots(db, roots, embedder=None, rebuild=False, progress=None, only=Non
     excluded = [norm(e) for e in dbm.excludes(db)]
     own = {norm(r[2]) for r in db.execute("PRAGMA database_list") if r[2]}
     own |= {o + "-wal" for o in own} | {o + "-shm" for o in own} | {o + "-journal" for o in own}
-    # id, path, size, modified, tier, file_ref, name, folder_id
+    # id, path, size, modified, tier, file_ref, name, folder_id, status, ext, byte_hash
     known_all = {
         norm(r[1]): r for r in db.execute(
-            "SELECT id, path, size, modified, tier, file_ref, name, folder_id FROM files")
+            "SELECT id, path, size, modified, tier, file_ref, name, folder_id, status, ext, byte_hash FROM files")
     }
+    transcripts = dbm.transcripts(db)
+    force = {norm(p) for p in (force or ())}
+    # A transcript saved by an interrupted `deskfind ocr` is picked up by any later scan.
+    force |= {k for k, v in known_all.items() if v[8] == "handwritten" and v[10] in transcripts}
+    # Scanned PDFs indexed before OCR existed (or with an older OCR) get one more try.
+    from .ocr import windows_available
+
+    ocr_retry = not only and dbm.get_meta(db, "ocr_version") != OCR_VERSION and windows_available()
+    if ocr_retry:
+        force |= {k for k, v in known_all.items() if v[9] == ".pdf" and v[8] in ("empty", "handwritten")}
     fcache = dbm.folder_map(db)
     if only:
         scopes = [(p, _root_for(p, roots)) for p in only]
@@ -343,7 +366,7 @@ def index_roots(db, roots, embedder=None, rebuild=False, progress=None, only=Non
                 stats.scanned += 1
                 tier, status = classify(e.name, ext, st, bulk, in_program)
                 old = known_all.get(key)
-                if (old and not rebuild and old[2] == st.st_size
+                if (old and not rebuild and key not in force and old[2] == st.st_size
                         and abs((old[3] or 0) - st.st_mtime) < 1e-6 and old[4] == tier):
                     stats.unchanged += 1
                     continue
@@ -406,7 +429,8 @@ def index_roots(db, roots, embedder=None, rebuild=False, progress=None, only=Non
     batch: list = []
     for item, is_new in [(i, True) for i in still_new] + [(i, False) for i in changed_items]:
         logged = log_events.get(item.root, False)
-        prepared = _prepare(item, item.root, now if (is_new and logged) else None, include_arrived=is_new)
+        prepared = _prepare(item, item.root, now if (is_new and logged) else None, include_arrived=is_new,
+                            transcripts=transcripts)
         status = prepared[0]["status"]
         stats.errors += status == "error"
         stats.name_only += item.tier == "name"
@@ -414,7 +438,7 @@ def index_roots(db, roots, embedder=None, rebuild=False, progress=None, only=Non
             stats.new += 1
         else:
             stats.updated += 1
-        if logged and (is_new or item.tier == "content"):
+        if logged and (is_new or (item.tier == "content" and norm(item.path) not in force)):
             action = "added" if is_new else "modified"
             dbm.add_event(db, action, item.path, item.old_id, None, item.folder_id, now)
             stats.events.append((action, item.path, None))
@@ -433,6 +457,8 @@ def index_roots(db, roots, embedder=None, rebuild=False, progress=None, only=Non
         dbm.delete_folders_under(db, scan, seen_dirs.get(scan, set()))
         if scan == root:
             dbm.mark_scanned(db, root)
+    if ocr_retry and walked:
+        dbm.set_meta(db, "ocr_version", OCR_VERSION)
     if changed:
         dbm.prune_events(db)
         dbm.bump_version(db)

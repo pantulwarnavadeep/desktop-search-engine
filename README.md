@@ -88,6 +88,25 @@ python -m deskfind similar "C:\path\to\file.docx"
 python -m deskfind stats
 ```
 
+**Scanned PDFs** are read automatically:
+
+- **Printed scans:** Windows' built-in OCR, with no download, at 0.1–0.3 s a page.
+- **Handwritten notes:** Windows OCR can't read handwriting; it returns noise. deskfind notices: if under 60% of the output is real words, the noise is not indexed and the file is queued. Then:
+
+```powershell
+lms server start; lms load google/gemma-4-e4b --gpu max   # any local model that reads images (LM Studio)
+python -m deskfind ocr --list                            # what is waiting
+python -m deskfind ocr                                   # transcribe them (about 20 s a page on a laptop GPU)
+```
+
+Ollama works too: `deskfind ocr --url http://localhost:11434/v1`. Transcripts are stored by the file's content hash, so a moved, renamed or copied scan is never transcribed twice.
+
+| Engine on the author's scans | Printed textbook page | Handwritten notes (3 pages) |
+|---|---|---|
+| Windows OCR | 10/10 key words, 0.1 s | 0/10 |
+| RapidOCR (PaddleOCR, ONNX) | 10/10, 5 s | 0–1/10 |
+| Gemma 4 E4B via LM Studio, RTX 4060 | — | 4–10/10, 17–24 s |
+
 **Start at login** (per user, no admin):
 
 ```powershell
@@ -196,13 +215,14 @@ deskfind/
   search.py        ranking, folder scoping and similar-copy groups
   indexer.py       whole-PC scan, folder tree, move/rename detection, tiers, embeddings
   watch.py         live updates: watcher + on-demand worker process, lock, start at login
+  ocr.py           scanned PDFs: Windows OCR (printed) and a local vision model (handwriting)
   places.py        real Desktop/Downloads/... locations, local drives, pretty paths
   extract.py       pdf, docx, pptx, xlsx, ipynb, html, code and text
   features.py      hashes, MinHash, file cards, chunks, copy-name normalisation
   embedder.py      MiniLM (sentence-transformers) or an offline hashing embedder
   db.py            SQLite schema (roots, folders, files, events, chunks, FTS5, trigram names)
   demo.py          builds the sample student folder used in the demo and tests
-tests/             58 tests; offline, about 15 s
+tests/             64 tests; offline, about 15 s
 ```
 
 ## Tests
@@ -231,7 +251,7 @@ Whole PC, two drives: 62,545 files in 2,834 folders, of which 6,537 documents we
 
 ## Limitations and next steps
 
-- Scanned PDFs and images have no text yet. Next: OCR with Tesseract.
+- Photos and screenshots (`.png`, `.jpg`) are not OCR'd yet, only scanned PDFs. Handwriting needs `deskfind ocr` to be run with a local vision model; the watcher doesn't do it on its own.
 - Dates are file-system dates. Files from WhatsApp or Google Drive get the download time as their "saved" date.
 - Thresholds were tuned on the demo folder. Build a set of about 20 real queries with known answers and tune against it.
 - All vectors are held in memory (about 100 MB for 50,000 files). Beyond a few hundred thousand files: `MinHashLSH` and an HNSW index (FAISS or sqlite-vec).

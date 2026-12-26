@@ -59,6 +59,15 @@ CREATE INDEX IF NOT EXISTS idx_files_size      ON files(size);
 CREATE INDEX IF NOT EXISTS idx_files_byte_hash ON files(byte_hash);
 CREATE INDEX IF NOT EXISTS idx_files_text_hash ON files(text_hash);
 CREATE INDEX IF NOT EXISTS idx_files_ref       ON files(file_ref);
+-- OCR / handwriting transcripts, keyed by the file's bytes: a moved or copied scan
+-- never needs reading again, and a schema rebuild keeps them (they are slow to make).
+CREATE TABLE IF NOT EXISTS transcripts (
+    byte_hash TEXT PRIMARY KEY,
+    method    TEXT NOT NULL,
+    text      TEXT NOT NULL,
+    created   REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS events (
     id        INTEGER PRIMARY KEY,
     time      REAL NOT NULL,
@@ -101,6 +110,9 @@ def connect(path: Path) -> sqlite3.Connection:
     return db
 
 
+_KEEP_META = ("excludes", "vision_url", "vision_model")
+
+
 def _migrate(db) -> None:
     """The index is a cache of the disk: on a format change, drop it and keep the folder list."""
     has_meta = db.execute("SELECT 1 FROM sqlite_master WHERE name = 'meta'").fetchone()
@@ -112,12 +124,15 @@ def _migrate(db) -> None:
     roots_ = []
     if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'roots'").fetchone():
         roots_ = [r[0] for r in db.execute("SELECT path FROM roots")]
+    keep = {k: get_meta(db, k) for k in _KEEP_META if get_meta(db, k) is not None}   # user settings
     for t in _DATA_TABLES + ["roots"]:
         db.execute(f"DROP TABLE IF EXISTS {t}")
     db.execute("DELETE FROM meta")
     db.executescript(SCHEMA)
     for r in roots_:
         db.execute("INSERT OR IGNORE INTO roots (path, added) VALUES (?, ?)", (r, time.time()))
+    for k, v in keep.items():
+        set_meta(db, k, v)
     set_meta(db, "rebuilt_from", version or "?")
     db.commit()
 
@@ -265,6 +280,15 @@ def move_file(db, file_id: int, path: str, name: str, folder_id: int, root: str,
                (file_id, fts_name, content[0] if content else ""))
     db.execute("DELETE FROM names WHERE rowid = ?", (file_id,))
     db.execute("INSERT INTO names (rowid, name, folders) VALUES (?, ?, ?)", (file_id, name, names_folders))
+
+
+def transcripts(db) -> dict[str, tuple[str, str]]:
+    return {h: (m, t) for h, m, t in db.execute("SELECT byte_hash, method, text FROM transcripts")}
+
+
+def save_transcript(db, byte_hash: str, method: str, text: str) -> None:
+    db.execute("INSERT OR REPLACE INTO transcripts (byte_hash, method, text, created) VALUES (?, ?, ?, ?)",
+               (byte_hash, method, text, time.time()))
 
 
 def add_event(db, action: str, path: str, file_id: int | None = None, old_path: str | None = None,

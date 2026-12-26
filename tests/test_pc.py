@@ -260,3 +260,16 @@ def test_folder_rename_moves_its_files(pc):
     reply = s.handle("dbms in my semester 3 folder")
     assert reply.outcome.results[0].name == "lab_manual_exp6.txt"
     assert db.execute("SELECT COUNT(*) FROM folders WHERE name = 'Sem3'").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("text, topic, type_label", [
+    ("docker notes on building images", "docker notes building images", ""),
+    ("docker images", "docker images", ""),
+    ("photos on desktop", "", "image"),
+    ("my videos", "", "video"),
+    ("installer for python", "python", "installer"),
+    ("latest python notebook", "", "notebook"),
+])
+def test_type_words_inside_a_topic(text, topic, type_label):
+    pq = parse_query(text, datetime(2026, 12, 26, 15))
+    assert (pq.topic, pq.type_label) == (topic, type_label)
