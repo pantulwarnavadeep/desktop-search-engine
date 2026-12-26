@@ -1,0 +1,18 @@
+# environments
+.venv/
+venv/
+.env
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# local data: the index and generated demo files never go to git
+*.db
+*.db-wal
+*.db-shm
+demo_corpus/
