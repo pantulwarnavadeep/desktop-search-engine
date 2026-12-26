@@ -177,24 +177,54 @@ def test_place_phrases(text, known, phrase, field):
     assert (pq.known_folder, pq.folder_phrase, pq.time_field) == (known, phrase, field)
 
 
-def test_watcher_picks_up_a_new_file(pc):
+def test_watcher_picks_up_a_new_file(pc, monkeypatch):
     pytest.importorskip("watchdog")
-    from deskfind.watch import Watcher
+    from deskfind.watch import InstanceLock, Watcher
 
+    monkeypatch.setenv("DESKFIND_EMBEDDER", "hashing")      # the worker process must not load a model
     root, desk, _, db, _ = pc
+    db_path = Path(db.execute("PRAGMA database_list").fetchone()[2])
     seen = []
-    w = Watcher(Path(db.execute("PRAGMA database_list").fetchone()[2]), quiet_seconds=0.5,
-                report=lambda st: seen.extend(st.events))
+    w = Watcher(db_path, quiet_seconds=0.5, idle_minutes=0.05, report=lambda st: seen.extend(st.events))
     w.start()
     try:
-        time.sleep(1.5)                                    # initial catch-up scan + observer start
+        deadline = time.time() + 60
+        while time.time() < deadline and w.worker.last_used == 0:
+            time.sleep(0.2)                                # initial catch-up scan in the worker
+        assert InstanceLock(db_path).holder_pid() == os.getpid()
+        assert not InstanceLock(db_path).acquire()         # a second watcher is refused
         (desk / "dropped here.txt").write_text("hello from the watcher test")
-        deadline = time.time() + 15
+        deadline = time.time() + 30
         while time.time() < deadline and not any(a == "added" for a, *_ in seen):
             time.sleep(0.2)
+        deadline = time.time() + 30
+        while time.time() < deadline and w.worker.proc is not None:
+            time.sleep(0.2)                                # idle worker exits, memory returned
+        assert w.worker.proc is None
     finally:
         w.stop()
     assert any(a == "added" and p.endswith("dropped here.txt") for a, p, _ in seen)
+    assert InstanceLock(db_path).holder_pid() is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows registry")
+def test_autostart_registry_round_trip(tmp_path):
+    from deskfind.watch import autostart_command, autostart_get, autostart_remove, autostart_set
+
+    key, value = r"Software\deskfind-tests", "watcher"              # never the real Run key
+    cmd = autostart_command(tmp_path / "index.db")
+    assert "pythonw.exe" in cmd.lower() and "'--background'" in cmd
+    try:
+        autostart_set(cmd, key, value)
+        assert autostart_get(key, value) == cmd
+        assert autostart_remove(key, value) and autostart_get(key, value) is None
+    finally:
+        import winreg
+        autostart_remove(key, value)
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+        except OSError:
+            pass
 
 
 def test_installed_programs_are_name_only(pc):

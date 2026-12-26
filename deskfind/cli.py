@@ -214,7 +214,9 @@ def cmd_recent(args) -> int:
 
 
 def cmd_watch(args) -> int:
-    from .watch import Watcher, describe_events
+    import time
+
+    from .watch import InstanceLock, Watcher, describe_events, log_to_file, set_low_priority
 
     db = dbm.connect(args.db)
     roots = dbm.roots(db)
@@ -222,19 +224,75 @@ def cmd_watch(args) -> int:
     if not roots:
         print("Nothing indexed yet. Run:  python -m deskfind index --pc   (or a folder)")
         return 1
-    print("Watching:", ", ".join(roots))
-    print("New, moved, renamed and deleted files are indexed within seconds. Ctrl+C to stop.", flush=True)
+    pid = InstanceLock(args.db).holder_pid()
+    if pid:
+        print(f"A watcher is already running (pid {pid}). Stop it with:  python -m deskfind stop")
+        return 1
+    if args.background:                       # started at login: no window, be polite
+        log_to_file(args.db)
+        set_low_priority()
+        time.sleep(args.delay)                # let Windows and your other apps start first
+    else:
+        print("Watching:", ", ".join(roots))
+        print("New, moved, renamed and deleted files are indexed within seconds. Ctrl+C to stop.", flush=True)
 
     def report(stats):
-        if stats.events:
+        if stats.events and not args.background:
             print(f"[{datetime.now():%H:%M:%S}] {len(stats.events)} change(s)")
             print("\n".join(describe_events(stats, pretty)), flush=True)
 
-    watcher = Watcher(args.db, quiet_seconds=args.quiet, reconcile_minutes=args.reconcile, report=report)
+    watcher = Watcher(args.db, quiet_seconds=args.quiet, reconcile_minutes=args.reconcile, report=report,
+                      idle_minutes=args.idle, background=args.background)
     try:
         watcher.run()
     except KeyboardInterrupt:
         print("\nStopped.")
+    except RuntimeError as err:               # lost the race with another watcher
+        print(err)
+        return 1
+    return 0
+
+
+def cmd_worker(args) -> int:
+    from .watch import worker_main
+
+    return worker_main(args.db)
+
+
+def cmd_stop(args) -> int:
+    import subprocess
+
+    from .watch import InstanceLock
+
+    pid = InstanceLock(args.db).holder_pid()
+    if not pid:
+        print("No watcher is running.")
+        return 0
+    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)   # it and its worker
+    print(f"Stopped the watcher (pid {pid}).")
+    return 0
+
+
+def cmd_autostart(args) -> int:
+    from .watch import InstanceLock, autostart_command, autostart_get, autostart_remove, autostart_set
+
+    if sys.platform != "win32":
+        print("Start-at-login is only set up automatically on Windows.")
+        return 1
+    if args.action == "on":
+        autostart_set(autostart_command(args.db))
+        print("The watcher will start 2 minutes after you log in (low priority, no window).")
+        print("Turn off any time:  python -m deskfind autostart off   (or Settings > Apps > Startup)")
+        print(f"Log: {Path(args.db).with_name('watch.log')}")
+    elif args.action == "off":
+        print("Start at login turned off." if autostart_remove() else "It was not set to start at login.")
+    current = autostart_get()
+    pid = InstanceLock(args.db).holder_pid()
+    if args.action == "status":
+        print(f"Start at login: {'on' if current else 'off'}")
+        print(f"Watcher running now: {'yes (pid %s)' % pid if pid else 'no'}")
+        if current and current != autostart_command(args.db):
+            print("Note: the start-up entry points to another copy; run 'autostart on' to update it.")
     return 0
 
 
@@ -266,10 +324,13 @@ def cmd_chat(args) -> int:
     session.searcher.embedder.encode(["warm up"])
     watcher = None
     if args.watch:
-        from .watch import Watcher
+        from .watch import InstanceLock, Watcher
 
-        watcher = Watcher(args.db)           # keeps the index current while you chat
-        watcher.start()
+        if InstanceLock(args.db).holder_pid():
+            print("A background watcher is already keeping the index current.")
+        else:
+            watcher = Watcher(args.db)       # keeps the index current while you chat
+            watcher.start()
     print(f"{session.searcher.n:,} files indexed{' (live)' if watcher else ''}. "
           "Type 'help' for examples, 'quit' to leave.\n")
     try:
@@ -322,7 +383,7 @@ def main(argv=None) -> int:
                                      epilog=HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db", type=Path, default=config.default_db_path(), help="index file (default: %(default)s)")
     parser.add_argument("--llm", action="store_true", help="use a local Ollama model to understand queries")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=True, metavar="command")
 
     p = sub.add_parser("index", help="add folders (or 'desktop', 'downloads', --pc) and index; none = rescan all")
     p.add_argument("folders", nargs="*")
@@ -342,7 +403,17 @@ def main(argv=None) -> int:
     p = sub.add_parser("watch", help="keep the index up to date live")
     p.add_argument("--quiet", type=float, default=2.0, help="seconds of calm before rescanning a folder")
     p.add_argument("--reconcile", type=float, default=15.0, help="minutes between full safety scans")
+    p.add_argument("--idle", type=float, default=5.0, help="minutes before the indexing worker exits")
+    p.add_argument("--background", action="store_true", help="no output, log to file, low priority")
+    p.add_argument("--delay", type=float, default=120.0, help="with --background: seconds to wait first")
     p.set_defaults(func=cmd_watch)
+
+    p = sub.add_parser("autostart", help="start the watcher when you log in: on | off | status")
+    p.add_argument("action", choices=["on", "off", "status"], nargs="?", default="status")
+    p.set_defaults(func=cmd_autostart)
+
+    sub.add_parser("stop", help="stop the running watcher").set_defaults(func=cmd_stop)
+    sub.add_parser("_worker").set_defaults(func=cmd_worker)          # internal: used by watch
 
     p = sub.add_parser("ask", help='one question, e.g. ask "last lab manual in nov"')
     p.add_argument("query", nargs="+")

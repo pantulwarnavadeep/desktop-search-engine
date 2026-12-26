@@ -88,6 +88,22 @@ python -m deskfind similar "C:\path\to\file.docx"
 python -m deskfind stats
 ```
 
+**Start at login** (per user, no admin):
+
+```powershell
+python -m deskfind autostart on       # adds a "deskfind watcher" entry to Startup apps
+python -m deskfind autostart status   # is it set up, and is a watcher running now?
+python -m deskfind stop               # stop the running watcher
+python -m deskfind autostart off      # or turn it off in Settings > Apps > Startup
+```
+
+The background watcher is built to be cheap to keep running:
+
+- **It starts 2 minutes after login**, so it doesn't compete with your other startup apps.
+- **It runs at below-normal priority** with no window, and logs to `%LOCALAPPDATA%\deskfind\watch.log`.
+- **It's split into two processes.** The watcher (about 80 MB) only notices which folders changed. A separate worker process does the reading and embedding: about 0.7–2 GB, at most 4 CPU threads. The worker exits after 5 idle minutes. Unloading the model inside a running process gives back almost nothing (measured: 46 of 700 MB), so a separate process is the only way to really return the memory.
+- **Only one watcher runs per index** (lock file). `chat --watch` uses the background one if it's running.
+
 Known folders such as `desktop` are asked from Windows rather than guessed, because they are often redirected (for example to `OneDrive\Pictures\Desktop`).
 
 The index is stored in `%LOCALAPPDATA%\deskfind\index.db`, outside the repo. Set `DESKFIND_DB` to put it somewhere else.
@@ -179,14 +195,14 @@ deskfind/
   query_parser.py  plain English -> ParsedQuery (rules + optional Ollama)
   search.py        ranking, folder scoping and similar-copy groups
   indexer.py       whole-PC scan, folder tree, move/rename detection, tiers, embeddings
-  watch.py         live updates (watchdog -> rescan changed folders -> reconcile)
+  watch.py         live updates: watcher + on-demand worker process, lock, start at login
   places.py        real Desktop/Downloads/... locations, local drives, pretty paths
   extract.py       pdf, docx, pptx, xlsx, ipynb, html, code and text
   features.py      hashes, MinHash, file cards, chunks, copy-name normalisation
   embedder.py      MiniLM (sentence-transformers) or an offline hashing embedder
   db.py            SQLite schema (roots, folders, files, events, chunks, FTS5, trigram names)
   demo.py          builds the sample student folder used in the demo and tests
-tests/             55 tests; offline, about 10 s
+tests/             58 tests; offline, about 15 s
 ```
 
 ## Tests
@@ -219,7 +235,7 @@ Whole PC, two drives: 62,545 files in 2,834 folders, of which 6,537 documents we
 - Dates are file-system dates. Files from WhatsApp or Google Drive get the download time as their "saved" date.
 - Thresholds were tuned on the demo folder. Build a set of about 20 real queries with known answers and tune against it.
 - All vectors are held in memory (about 100 MB for 50,000 files). Beyond a few hundred thousand files: `MinHashLSH` and an HNSW index (FAISS or sqlite-vec).
-- `watch` must be running to catch changes live. Otherwise the next `index` or `watch` start catches up. Next: start it at login and add a tray icon.
+- Changes made while the watcher isn't running are picked up by its catch-up scan at the next start. The first change after an idle period takes about 25 s, the time to start the worker and load the model. Next: a tray icon.
 - With admin rights, reading the USN change journal would also catch changes made while deskfind was off, even renames, with no rescan. Not done, so deskfind can run as a normal user.
 - Planned: a PySide6 window with a global hotkey, and question answering over the found files with a local LLM.
 

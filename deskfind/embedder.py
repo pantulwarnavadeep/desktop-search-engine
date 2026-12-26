@@ -46,6 +46,19 @@ class SentenceTransformerEmbedder:
         return vecs.astype(np.float32)
 
 
+    @property
+    def loaded(self) -> bool:
+        return self._model is not None
+
+    def release(self) -> None:
+        """Free the model (about 0.7 GB); the next encode() loads it again."""
+        import gc
+
+        with self._lock:
+            self._model = None
+        gc.collect()
+
+
 class HashingEmbedder:
     """Bag-of-words hashed into 384 dims. No download, no GPU; understands words, not meaning."""
 
