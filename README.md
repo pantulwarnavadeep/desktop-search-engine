@@ -181,3 +181,7 @@ The tests build the demo folder in a temp directory and index it with the offlin
 - Thresholds were tuned on the demo folder. Build a set of about 20 real queries with known answers and tune against it.
 - All vectors are held in memory, which is fine up to tens of thousands of files. Beyond that: `MinHashLSH` and sqlite-vec or FAISS.
 - Planned: Watchdog for live re-indexing, a PySide6 window with a global hotkey, and question answering over the found files with a local LLM.
+
+## License
+
+[MIT](LICENSE) © 2026 Navadeep Pantulwar
