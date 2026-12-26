@@ -17,6 +17,10 @@ def default_db_path() -> Path:
 
 
 EMBED_MODEL = os.environ.get("DESKFIND_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+EMBED_MAX_TOKENS = 256                  # what all-MiniLM-L6-v2 was trained with (sentence-transformers' cut-off)
+# The ONNX copy of the model. Not under AppData: a packaged app (MSIX) writing new folders
+# there gets a private copy other programs never see.
+MODEL_DIR = Path(os.environ.get("DESKFIND_MODEL_DIR") or Path.home() / ".cache" / "deskfind" / "models")
 LLM_MODEL = os.environ.get("DESKFIND_LLM_MODEL", "qwen2.5:3b")
 OLLAMA_URL = os.environ.get("DESKFIND_OLLAMA_URL", "http://localhost:11434")
 

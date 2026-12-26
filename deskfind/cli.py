@@ -153,7 +153,12 @@ def cmd_index(args) -> int:
         return 1
 
     if not os.environ.get("DESKFIND_EMBEDDER"):
-        print("Loading embedding model (the first run downloads about 90 MB)...", flush=True)
+        from .embedder import model_ready
+
+        # Indexing is something you start: on a new PC it may fetch the model once (~90 MB).
+        os.environ.setdefault("DESKFIND_DOWNLOAD", "1")
+        if not model_ready():
+            print("Preparing the search model (one time: converted locally, or a ~90 MB download)...", flush=True)
 
     def progress(stats):
         print(f"\r  {stats.summary()}" + " " * 4, end="", flush=True)
@@ -508,6 +513,34 @@ def cmd_remove_root(args) -> int:
     return 0
 
 
+def cmd_model(args) -> int:
+    """Where the ONNX search model is, and making it: convert a local PyTorch copy or download."""
+    from . import embedder as E
+
+    folder = E.model_dir()
+    if args.action == "convert":
+        print("Converting the local PyTorch copy to ONNX (needs torch, transformers and onnx)...", flush=True)
+        try:
+            E.export_from_torch()
+        except Exception as err:
+            print(f"Could not convert: {type(err).__name__}: {err}")
+            print("Download the ready-made ONNX model instead:  deskfind model download")
+            return 1
+    elif args.action == "download":
+        print(f"Downloading {config.EMBED_MODEL} (ONNX, about 90 MB) from Hugging Face...", flush=True)
+        E.download()
+    print(f"Model:   {config.EMBED_MODEL}")
+    print(f"Folder:  {folder}")
+    if E.model_ready():
+        size = sum(f.stat().st_size for f in folder.iterdir()) / 1e6
+        print(f"Status:  ready ({size:.0f} MB)")
+    else:
+        print("Status:  not there yet. 'deskfind model convert' (uses a local PyTorch copy, no download) "
+              "or 'deskfind model download' (about 90 MB)")
+    print(f"In use:  {type(E.get_embedder()).__name__}")
+    return 0
+
+
 def cmd_demo(args) -> int:
     from .demo import make_demo_corpus
 
@@ -587,5 +620,15 @@ def main(argv=None) -> int:
     p.add_argument("folder", nargs="?", default="demo_corpus")
     p.set_defaults(func=cmd_demo)
 
+    p = sub.add_parser("model", help="the search model (ONNX): status | convert | download")
+    p.add_argument("action", choices=["status", "convert", "download"], nargs="?", default="status")
+    p.set_defaults(func=cmd_model)
+
     args = parser.parse_args(argv)
-    return args.func(args)
+    from .embedder import ModelMissing
+
+    try:
+        return args.func(args)
+    except ModelMissing as err:
+        print(f"Search model missing: {err}")
+        return 1

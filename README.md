@@ -70,7 +70,7 @@ python -m venv .venv
 pip install -r requirements.txt
 
 python -m deskfind demo demo_corpus   # optional: a sample student folder
-python -m deskfind index demo_corpus  # first run downloads the 90 MB MiniLM model
+python -m deskfind index demo_corpus  # first run fetches the search model once (about 90 MB)
 python -m deskfind chat
 ```
 
@@ -137,8 +137,17 @@ Known folders such as `desktop` are asked from Windows rather than guessed, beca
 
 The index is stored in `%LOCALAPPDATA%\deskfind\index.db`, outside the repo. Set `DESKFIND_DB` to put it somewhere else.
 
-**GPU (optional):** embedding is the slow part of indexing, at about 70 text pieces per second on a laptop CPU. With an NVIDIA GPU, install the CUDA build of PyTorch for a large speed-up:
-`pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu128`
+**The search model** (all-MiniLM-L6-v2) runs on ONNX Runtime, not PyTorch. It is the same model with the same weights, so the vectors are identical, but much lighter. Measured on the author's laptop (CPU, 600 real text chunks), each in its own process:
+
+| | ONNX Runtime | PyTorch (sentence-transformers) |
+|---|---|---|
+| Load | 0.3 s | 9.6 s |
+| RAM | 288 MB | 983 MB |
+| Speed | 90 chunks/s | 82 chunks/s |
+| Installed packages | about 96 MB (onnxruntime 41, onnx 43, tokenizers 7, huggingface-hub 5) | about 1.3 GB (torch 1,194, transformers 95, sentence-transformers 3) |
+| Vectors vs. each other | cosine 1.000000 on 2,000 chunks; same top-5 on 10 real queries | |
+
+The model files (`model.onnx`, `tokenizer.json`, 92 MB) live in `%USERPROFILE%\.cache\deskfind\models` (`DESKFIND_MODEL_DIR` to move them). The first `deskfind index` makes them: it converts a PyTorch copy if one is already on the PC, and otherwise downloads the ONNX export published on the model's Hugging Face page. Attention, LayerNorm and GELU are then fused into single operations (about 25% faster, identical output). `deskfind model status | convert | download` does this by hand. Searching never downloads anything. `DESKFIND_EMBEDDER=torch` (with `pip install -r requirements-torch.txt`) uses the old PyTorch route.
 
 ## What you can say
 
@@ -231,7 +240,7 @@ deskfind/
   places.py        real Desktop/Downloads/... locations, local drives, pretty paths
   extract.py       pdf, docx, pptx, xlsx, ipynb, html, code and text
   features.py      hashes, MinHash, file cards, chunks, copy-name normalisation
-  embedder.py      MiniLM (sentence-transformers) or an offline hashing embedder
+  embedder.py      MiniLM on ONNX Runtime (or PyTorch), model conversion/download, hashing embedder for tests
   db.py            SQLite schema (roots, folders, files, events, chunks, FTS5, trigram names)
   demo.py          builds the sample student folder used in the demo and tests
 tests/             79 tests; offline, about 15 s
@@ -246,7 +255,7 @@ python -m pytest -q
 
 The tests build the demo folder in a temp directory and index it with the offline hashing embedder, so they need no model download. They cover date parsing, follow-up commands, "last lab manual in Nov", all copy groups, incremental re-indexing, unplugged drives and OneDrive placeholders. They also cover the folder tree, moves and renames, "added" time, folder-scoped questions, secrets, bulk and program folders, exclusions, a live watcher picking up a new file, scanned-PDF OCR, and handwriting runs that resume page by page and pause when you come back.
 
-## Measured performance (CPU-only laptop, i.e. no CUDA build of PyTorch)
+## Measured performance (CPU-only laptop)
 
 Whole PC, two drives: 62,545 files in 2,834 folders, of which 6,537 documents were read.
 
@@ -254,12 +263,12 @@ Whole PC, two drives: 62,545 files in 2,834 folders, of which 6,537 documents we
 |---|---|
 | Walk both drives (names, sizes, dates) | about 3 s |
 | First full index | about 20 min, mostly embedding text on the CPU (much faster with a CUDA GPU) |
-| Re-index, nothing changed | a few seconds, plus about 25 s to load the model if any document changed |
+| Re-index, nothing changed | a few seconds (loading the model takes 0.3 s with ONNX; it was about 10–25 s with PyTorch) |
 | Live update after adding/moving/renaming a file | 2–8 s |
 | Load the index for searching | about 7 s |
 | Search | 1–105 ms |
 | Similar copies | 12 ms (the first call after loading: about 0.5 s) |
-| Memory while indexing | about 2.4 GB peak (about 0.7 GB of it is the model) |
+| Memory while indexing | about 2.4 GB peak with PyTorch (first full index); a re-index on ONNX peaked at 395 MB (a first full index on ONNX is not re-measured yet) |
 
 ## Limitations and next steps
 
@@ -267,7 +276,7 @@ Whole PC, two drives: 62,545 files in 2,834 folders, of which 6,537 documents we
 - Dates are file-system dates. Files from WhatsApp or Google Drive get the download time as their "saved" date.
 - Thresholds were tuned on the demo folder. Build a set of about 20 real queries with known answers and tune against it.
 - All vectors are held in memory (about 100 MB for 50,000 files). Beyond a few hundred thousand files: `MinHashLSH` and an HNSW index (FAISS or sqlite-vec).
-- Changes made while the watcher isn't running are picked up by its catch-up scan at the next start. The first change after an idle period takes about 25 s, the time to start the worker and load the model. Next: a tray icon.
+- Changes made while the watcher isn't running are picked up by its catch-up scan at the next start. The first change after an idle period takes a few seconds longer, to start the worker and load the model. Next: a tray icon.
 - With admin rights, reading the USN change journal would also catch changes made while deskfind was off, even renames, with no rescan. Not done, so deskfind can run as a normal user.
 - Planned: a PySide6 window with a global hotkey, and question answering over the found files with a local LLM.
 

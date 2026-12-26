@@ -12,7 +12,10 @@ license-files = ["LICENSE"]
 authors = [{ name = "Navadeep Pantulwar" }]
 requires-python = ">=3.10"
 dependencies = [
-    "sentence-transformers>=3.0",
+    "onnxruntime>=1.18",
+    "onnx>=1.16",
+    "tokenizers>=0.19",
+    "huggingface-hub>=0.23",
     "numpy>=1.26",
     "datasketch>=1.6",
     "rapidfuzz>=3.0",
@@ -33,6 +36,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+torch = ["sentence-transformers>=3.0", "torch>=2.2"]
 
 [project.scripts]
 deskfind = "deskfind.cli:main"

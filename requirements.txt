@@ -1,6 +1,9 @@
 # Tested on Windows 11, Python 3.13
-sentence-transformers==5.0.0
-torch==2.7.1
+# Search model (all-MiniLM-L6-v2) on ONNX Runtime: no PyTorch needed
+onnxruntime==1.22.1
+onnx==1.18.0
+tokenizers==0.21.4
+huggingface-hub==0.34.3
 numpy==2.3.2
 datasketch==1.10.0
 rapidfuzz==3.14.5

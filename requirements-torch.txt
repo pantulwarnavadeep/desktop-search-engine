@@ -1,0 +1,5 @@
+# Optional: only to convert the model from PyTorch yourself (`deskfind model convert`)
+# or to compare with the old route (DESKFIND_EMBEDDER=torch). Not needed for searching.
+-r requirements.txt
+sentence-transformers==5.0.0
+torch==2.7.1
