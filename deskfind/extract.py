@@ -29,10 +29,18 @@ def extract_text(path: Path) -> str:
     return text[: config.MAX_TEXT_CHARS]
 
 
+class NotText(Exception):
+    """A file with a text-like extension that is really binary (e.g. .ts video segments)."""
+
+
 def read_plain(path: Path) -> str:
+    if path.stat().st_size > config.MAX_PLAIN_BYTES:
+        raise NotText("too large for a plain-text file")
     raw = path.read_bytes()[: config.MAX_TEXT_CHARS * 4]
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         return raw.decode("utf-16", errors="ignore")
+    if b"\x00" in raw[:8192]:
+        raise NotText("binary content")
     try:
         return raw.decode("utf-8-sig")
     except UnicodeDecodeError:

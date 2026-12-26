@@ -42,6 +42,11 @@ TYPE_GROUPS: dict[str, set[str]] = {
     "text": {".txt", ".md"},
     "python": {".py", ".ipynb"},
     "code": CODE_EXTS,
+    "image": {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".heic", ".svg", ".tif", ".tiff"},
+    "video": {".mp4", ".mkv", ".mov", ".avi", ".webm", ".wmv", ".m4v"},
+    "audio": {".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg"},
+    "archive": {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz"},
+    "installer": {".exe", ".msi"},
 }
 
 # Folder names never worth indexing (compared lowercase).
@@ -53,7 +58,25 @@ SKIP_DIRS = {
     "$recycle.bin", "system volume information", "recovery",
     "arduinodata",          # Arduino IDE package cache (thousands of library headers)
     "virtual machines",     # VMware's default VM folder (disk images and vmware.log)
+    # whole-PC scans: operating system, installed software, package managers, caches
+    "perflogs", "msocache", "windows.old", "windowsapps", "onedrivetemp",
+    "anaconda3", "miniconda3", "pkgs", "envs", "steamapps", "steamlibrary", "xboxgames",
+    "epic games", "riot games", "intermediate", "deriveddatacache", "drivers", "inetpub",
+    "oraclexe",
 }
+
+# Files never worth listing.
+SKIP_FILES = {"desktop.ini", "thumbs.db", "ntuser.dat", "ntuser.ini", "ntuser.pol", "iconcache.db"}
+SKIP_FILE_PREFIXES = ("~$", ".", "ntuser.dat")
+
+# Never read the contents of likely secrets (they stay findable by name only).
+SECRET_EXTS = {".kdbx", ".kdb", ".pem", ".key", ".pfx", ".p12", ".ppk", ".jks", ".keystore", ".gpg"}
+SECRET_NAME_PARTS = ("credential", "secret", "password", "passwd", "token", "apikey", "api_key",
+                     "private_key", "id_rsa", "id_ed25519", "wallet")
+
+# A folder holding more than this many non-document files of one type is a dataset or a
+# cache (cervical_images/000123.bmp...): catalogued, but not embedded one by one.
+BULK_THRESHOLD = 200
 
 # Windows attributes for cloud-only placeholders (OneDrive "Files On-Demand").
 # Reading such a file forces a download, so we index its name and dates only.
@@ -64,6 +87,9 @@ CLOUD_ATTRS = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTR
 
 # --- Indexing limits --------------------------------------------------------
 MAX_FILE_BYTES = 50 * 1024 * 1024      # bigger files: metadata only
+MAX_PLAIN_BYTES = 5 * 1024 * 1024      # .txt/.json/.csv/... beyond this: name only (logs, dumps)
+MACHINE_FILE_WEIGHT = 0.8               # score factor for files inside installed apps / datasets
+MAX_TEXT_CHARS = 2_000_000              # text indexed per file (about 300k words) bounds memory
 MAX_TEXT_CHARS = 400_000               # text kept per file
 MAX_PDF_PAGES = 300
 CARD_HEAD_WORDS = 15                   # title-sized opening; more text drowns the identity
@@ -78,6 +104,10 @@ BATCH_FILES = 32                       # files embedded per batch
 W_MEANING, W_NAME, W_KEYWORD = 0.55, 0.25, 0.20
 MIN_SCORE = 0.35          # below this a match is reported as weak
 RELATIVE_GATE = 0.75      # for "last/newest": keep files scoring >= 75% of the best
+
+# --- Search -----------------------------------------------------------------
+RERANK_POOL = 1500        # candidates scored in full per query (from vectors, names, keywords)
+FOLD_PER_FOLDER = 3       # listings without a topic show at most this many files per folder
 
 # --- Similar-copy thresholds (MinHash Jaccard / cosine) ----------------------
 SAME_CONTENT_JACCARD = 0.90

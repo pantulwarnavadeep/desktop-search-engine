@@ -29,6 +29,11 @@ class ParsedQuery:
     date_to: float | None = None
     date_label: str = ""
     sort: str = "relevance"     # relevance | newest | oldest
+    time_field: str = "modified"  # modified ("saved") | arrived ("added", "downloaded", "moved")
+    known_folder: str = ""      # desktop | downloads | documents | pictures | music | videos | onedrive
+    folder_phrase: str = ""     # "dbms lab" from "in my dbms lab folder"
+    folder_ids: set[int] | None = None   # filled in by the searcher
+    folder_label: str = ""
     exts: set[str] | None = None
     type_label: str = ""
     limit: int = 5
@@ -38,12 +43,16 @@ class ParsedQuery:
 
     @property
     def has_filters(self) -> bool:
-        return bool(self.date_from or self.date_to or self.exts)
+        return bool(self.date_from or self.date_to or self.exts or self.known_folder or self.folder_phrase)
 
     def describe(self) -> str:
         bits = [f"topic='{self.topic}'" if self.topic else "any topic"]
         if self.date_label:
-            bits.append(f"saved {self.date_label}")
+            bits.append(f"{'added' if self.time_field == 'arrived' else 'saved'} {self.date_label}")
+        elif self.time_field == "arrived":
+            bits.append("by when added")
+        if self.folder_label or self.known_folder or self.folder_phrase:
+            bits.append(f"in {self.folder_label or self.known_folder or self.folder_phrase}")
         if self.type_label:
             bits.append(f"type={self.type_label}")
         if self.sort != "relevance":
@@ -75,6 +84,11 @@ TYPE_PATTERNS = [
     (r"\bpython\s+(?:files?|scripts?|code|programs?)\b|\.py\b|\bpy\s+files?\b", "python"),
     (r"\btext\s+files?\b|(?:\.|(?<![\w.]))txt\b", "text"),
     (r"\bcode\s+files?\b|\bsource\s+code\b|\bscripts?\b", "code"),
+    (r"\bphotos?\b|\bimages?\b|\bpics?\b|\bpictures?\b|\bscreenshots?\b|(?:\.|(?<![\w.]))(?:jpe?g|png|heic)\b", "image"),
+    (r"\bvideos?\b|\bmovies?\b|\bclips?\b|\brecordings?\b|(?:\.|(?<![\w.]))(?:mp4|mkv|mov)\b", "video"),
+    (r"\baudio\b|\bsongs?\b|\bmusic\b|(?:\.|(?<![\w.]))(?:mp3|wav)\b", "audio"),
+    (r"\bzips?\b|\barchives?\b|\bcompressed\b|(?:\.|(?<![\w.]))(?:rar|7z)\b", "archive"),
+    (r"\binstallers?\b|\bsetups?\b|(?:\.|(?<![\w.]))(?:exe|msi)\b", "installer"),
 ]
 
 TYPE_HINT_WORDS = {"python", "jupyter", "excel", "word", "powerpoint", "ms", "google", "adobe"}
@@ -89,7 +103,8 @@ may might should must
 about with to for on at by and or in from during of into up out
 file files document documents doc docs thing things stuff work works copy version
 saved save stored kept created made make wrote written write edited modified updated
-downloaded worked working typed prepared
+downloaded worked working typed prepared added add put moved move copied pasted
+dropped received got kept placed new folder folders directory
 last latest recent recently newest most oldest earliest first
 which what where when that
 """.split())
@@ -225,6 +240,37 @@ def _parse_dates(q: str, pq: ParsedQuery, now: datetime) -> str:
     return q
 
 
+KNOWN_RE = r"(desktop|desk\s+top|downloads?|documents|docs|pictures|photos|music|videos|onedrive)"
+ARRIVAL_RE = r"\b(added|add|put|moved|move|copied|pasted|dropped|downloaded|download|received|got|placed|new)\b"
+
+
+def _parse_places(q: str, pq: ParsedQuery) -> str:
+    """'on my desktop', 'in downloads', 'in my DBMS lab folder', 'added', 'downloaded'."""
+    if re.search(ARRIVAL_RE, q):
+        pq.time_field = "arrived"
+        if re.search(r"\bnew\b", q) and pq.sort == "relevance":
+            pq.sort = "newest"
+    m = re.search(rf"\b(?:in|inside|on|from|to|into|onto|under|within|at)\s+(?:my\s+|the\s+)?{KNOWN_RE}(?:\s+folder)?\b", q)
+    if m:
+        from .places import canonical
+
+        word = canonical(re.sub(r"\s+", " ", m.group(1)))
+        pq.known_folder = "desktop" if word == "desk top" else word
+        if pq.known_folder == "download":
+            pq.known_folder = "downloads"
+        return _cut(q, m)
+    m = re.search(r"\b(?:in|inside|from|under|within|into|to|of)\s+(?:my\s+|the\s+|our\s+)?"
+                  r"((?:[\w&+#.\-]+\s+){0,3}?[\w&+#.\-]+)\s+(?:folder|directory|dir)\b", q)
+    if m:
+        pq.folder_phrase = m.group(1).strip()
+        return _cut(q, m)
+    m = re.search(r"\b(?:in|from|on)\s+(?:my\s+)?([a-z]):\s*(?:drive)?\b|\b([a-z])\s+drive\b", q)
+    if m:
+        pq.folder_phrase = f"{(m.group(1) or m.group(2)).upper()}:"
+        return _cut(q, m)
+    return q
+
+
 def _parse_types(q: str, pq: ParsedQuery) -> str:
     labels = []
     for pattern, label in TYPE_PATTERNS:
@@ -304,6 +350,7 @@ def parse_query(query: str, now: datetime | None = None) -> ParsedQuery:
         pq.limit = 50
 
     q = _parse_dates(q, pq, now)
+    q = _parse_places(q, pq)
     q = _parse_types(q, pq)
 
     if re.search(r"\b(last|latest|newest|most\s+recent|recent|recently)\b", q):
@@ -393,6 +440,11 @@ def understand(query: str, now: datetime | None = None, use_llm: bool = False) -
         pq.notes.append("LLM unavailable; used rules")
         return pq
     smart.action, smart.target, smart.limit = pq.action, pq.target, pq.limit
+    # Places and "added vs saved" come from the rules (folder names are not the LLM's job).
+    smart.known_folder, smart.folder_phrase, smart.time_field = pq.known_folder, pq.folder_phrase, pq.time_field
     if not smart.topic:
         smart.topic = pq.topic
+    elif pq.known_folder or pq.folder_phrase:
+        place = {pq.known_folder, *pq.folder_phrase.split()} - {""}
+        smart.topic = " ".join(w for w in smart.topic.split() if w.lower() not in place) or pq.topic
     return smart

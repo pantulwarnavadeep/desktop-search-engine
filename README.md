@@ -14,6 +14,14 @@ deskfind> find similar copies of it
 
 lists every copy and version of it: the identical copy in Downloads, the PDF you exported, the edited "final" version on your Desktop and a classmate's version.
 
+It covers the **whole PC**. Every file on every local drive is catalogued in its place in the folder tree, and documents are also read. When you drop a file on the Desktop, move a folder or rename a photo, `deskfind watch` notices within seconds. The next question then takes it into account:
+
+```
+deskfind> what did I add to my desktop today
+deskfind> lab manual in my dbms folder
+deskfind> history of it              (where it was before it was moved)
+```
+
 Everything runs offline on your machine. No file content leaves your computer.
 
 ## Demo
@@ -66,15 +74,21 @@ python -m deskfind index demo_corpus  # first run downloads the 90 MB MiniLM mod
 python -m deskfind chat
 ```
 
-Index your own folders. Re-running `index` only re-reads files that changed:
+Index the whole PC, or just some folders. Re-running `index` only re-reads files that changed:
 
 ```powershell
-python -m deskfind index "$HOME\Documents" "$HOME\Desktop" "$HOME\Downloads"
-python -m deskfind index                  # rescan everything indexed so far
+python -m deskfind index --pc             # every local drive; Windows, Program Files, AppData excluded
+python -m deskfind index desktop downloads documents     # or known folders / any paths
+python -m deskfind watch                  # keep it live: new, moved, renamed, deleted files
+python -m deskfind chat --watch           # chat and watch in one window
+python -m deskfind recent                 # what changed lately
+python -m deskfind exclude "A:\datasets"  # never index a folder (exclude --remove to undo)
 python -m deskfind ask "ml assignment between oct and nov"
 python -m deskfind similar "C:\path\to\file.docx"
 python -m deskfind stats
 ```
+
+Known folders such as `desktop` are asked from Windows rather than guessed, because they are often redirected (for example to `OneDrive\Pictures\Desktop`).
 
 The index is stored in `%LOCALAPPDATA%\deskfind\index.db`, outside the repo. Set `DESKFIND_DB` to put it somewhere else.
 
@@ -91,7 +105,10 @@ The index is stored in `%LOCALAPPDATA%\deskfind\index.db`, outside the repo. Set
 | `files similar to my dbms lab manual` | finds that file first, then its copies |
 | `open it`, `open 2`, `open the second one` | opens it in its default app |
 | `show it in folder`, `where is my os lab manual` | selects it in Explorer |
-| `only pdfs`, `only last week` | narrows the previous search |
+| `only pdfs`, `only last week`, `only on desktop` | narrows the previous search |
+| `what did I add to my desktop today`, `the pdf I downloaded yesterday` | *added* time, not saved time |
+| `lab manual in my dbms folder`, `photos in downloads`, `videos on A drive` | searches one folder tree |
+| `recent changes`, `history of it` | new / moved / renamed / deleted files |
 | `more` | next page of results |
 | `latest python notebook`, `slides I made yesterday` | file-type filters |
 | `ml assignment between oct and nov`, `before nov 2025`, `3 days ago`, `last month` | date phrases |
@@ -99,6 +116,20 @@ The index is stored in `%LOCALAPPDATA%\deskfind\index.db`, outside the repo. Set
 Optional: with [Ollama](https://ollama.com) running a small model (`ollama pull qwen2.5:3b`), add `--llm` to handle phrasing the rules don't cover. The model returns the same fields as JSON. If Ollama isn't running, deskfind falls back to the rules.
 
 ## How it works
+
+### Whole-PC catalogue
+
+Research notes (Windows Search internals, voidtools Everything, the NTFS USN journal) led to this design:
+
+- **Two tiers, like Windows Search.** Every file gets a catalogue row: name, folder, size, dates, and a name embedding. Only documents deskfind can read get the *content* tier: text, keyword index, chunk embeddings and MinHash. On this laptop that's about 54,000 catalogued files, of which about 6,500 are read.
+- **Folder tree.** A `folders` table with parent links. Paths display as `Desktop > Sem3 > DBMS`, and "in my dbms folder" means that folder's whole subtree. Folder names are matched fuzzily.
+- **Moves and renames are recognised, not re-read.** Each file's NTFS file ID (`st_ino`) is stored. It survives a move or rename, so a file that vanished from one path and appeared at another is the same file. It keeps its vectors and gets a `moved` or `renamed` event. Without an ID (for example on FAT drives), deskfind falls back to matching name + size + date.
+- **"Added" time.** The first scan of a drive records nothing, to avoid flooding the history. After that, each new file gets the time it arrived. Older files use Windows' creation time, which downloads and copies set.
+- **Live updates without admin.** The NTFS change journal (what Everything uses) needs administrator rights. Instead, `watch` uses `ReadDirectoryChangesW` (through watchdog) only to learn *which folders* changed. After 2 quiet seconds it rescans just those folders, with the normal scanner. Those notifications can be lost under heavy load, so a full reconcile scan runs every 15 minutes. A full scan of 54,000 files takes about 1 second when nothing changed.
+- **Not read:** installed programs (a folder with an uninstaller, or `.exe` + DLLs), folders with more than 200 files of one non-document type (datasets, frame dumps), files that look like secrets (`.pem`, `.kdbx`, names containing *password*, *token*, *credential*...), binary files with text extensions, and OneDrive online-only files. They stay findable by name.
+- **Search scales by bounding the work.** Filters (date, type, folder subtree) run first. Then at most 1,500 candidates are fully scored: the best by meaning, plus every hit from the keyword index and a trigram index of file and folder names.
+
+### Finding and ranking
 
 ```
                  index (once, then incremental)
@@ -146,14 +177,16 @@ deskfind/
   cli.py           commands and terminal output
   session.py       conversation memory ("it", "#2", "only pdfs", "more")
   query_parser.py  plain English -> ParsedQuery (rules + optional Ollama)
-  search.py        ranking and similar-copy groups
-  indexer.py       incremental scan, extraction, fingerprints, batched embeddings
+  search.py        ranking, folder scoping and similar-copy groups
+  indexer.py       whole-PC scan, folder tree, move/rename detection, tiers, embeddings
+  watch.py         live updates (watchdog -> rescan changed folders -> reconcile)
+  places.py        real Desktop/Downloads/... locations, local drives, pretty paths
   extract.py       pdf, docx, pptx, xlsx, ipynb, html, code and text
   features.py      hashes, MinHash, file cards, chunks, copy-name normalisation
   embedder.py      MiniLM (sentence-transformers) or an offline hashing embedder
-  db.py            SQLite schema (files, chunks, FTS5)
+  db.py            SQLite schema (roots, folders, files, events, chunks, FTS5, trigram names)
   demo.py          builds the sample student folder used in the demo and tests
-tests/             36 tests; offline, about 5 s
+tests/             55 tests; offline, about 10 s
 ```
 
 ## Tests
@@ -163,24 +196,32 @@ pip install pytest
 python -m pytest -q
 ```
 
-The tests build the demo folder in a temp directory and index it with the offline hashing embedder, so they need no model download. They cover date parsing, follow-up commands, "last lab manual in Nov", all copy groups, incremental re-indexing, unplugged drives and OneDrive placeholders.
+The tests build the demo folder in a temp directory and index it with the offline hashing embedder, so they need no model download. They cover date parsing, follow-up commands, "last lab manual in Nov", all copy groups, incremental re-indexing, unplugged drives and OneDrive placeholders. They also cover the folder tree, moves and renames, "added" time, folder-scoped questions, secrets, bulk and program folders, exclusions, and a live watcher picking up a new file.
 
-## Measured performance (CPU-only laptop, 325 files)
+## Measured performance (CPU-only laptop, i.e. no CUDA build of PyTorch)
+
+Whole PC, two drives: 62,545 files in 2,834 folders, of which 6,537 documents were read.
 
 | Step | Time |
 |---|---|
-| First index | 73 s (about 25 s of that is loading PyTorch and the model) |
-| Re-index, nothing changed | under 1 s |
-| Search | 5–90 ms |
-| Similar copies | about 1 ms |
+| Walk both drives (names, sizes, dates) | about 3 s |
+| First full index | about 20 min, mostly embedding text on the CPU (much faster with a CUDA GPU) |
+| Re-index, nothing changed | a few seconds, plus about 25 s to load the model if any document changed |
+| Live update after adding/moving/renaming a file | 2–8 s |
+| Load the index for searching | about 7 s |
+| Search | 1–105 ms |
+| Similar copies | 12 ms (the first call after loading: about 0.5 s) |
+| Memory while indexing | about 2.4 GB peak (about 0.7 GB of it is the model) |
 
 ## Limitations and next steps
 
 - Scanned PDFs and images have no text yet. Next: OCR with Tesseract.
 - Dates are file-system dates. Files from WhatsApp or Google Drive get the download time as their "saved" date.
 - Thresholds were tuned on the demo folder. Build a set of about 20 real queries with known answers and tune against it.
-- All vectors are held in memory, which is fine up to tens of thousands of files. Beyond that: `MinHashLSH` and sqlite-vec or FAISS.
-- Planned: Watchdog for live re-indexing, a PySide6 window with a global hotkey, and question answering over the found files with a local LLM.
+- All vectors are held in memory (about 100 MB for 50,000 files). Beyond a few hundred thousand files: `MinHashLSH` and an HNSW index (FAISS or sqlite-vec).
+- `watch` must be running to catch changes live. Otherwise the next `index` or `watch` start catches up. Next: start it at login and add a tray icon.
+- With admin rights, reading the USN change journal would also catch changes made while deskfind was off, even renames, with no rescan. Not done, so deskfind can run as a normal user.
+- Planned: a PySide6 window with a global hotkey, and question answering over the found files with a local LLM.
 
 ## License
 

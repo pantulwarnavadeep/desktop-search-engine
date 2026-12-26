@@ -10,7 +10,9 @@ from datetime import datetime
 from pathlib import Path
 
 from . import config, db as dbm
+from .db import norm
 from .indexer import _under, index_roots
+from .places import fixed_drives, known_folders, pretty
 from .search import Searcher
 from .session import HELP, Reply, Session
 
@@ -21,6 +23,11 @@ if USE_COLOR and sys.platform == "win32":
 
 def c(text: str, code: str) -> str:
     return f"\033[{code}m{text}\033[0m" if USE_COLOR else text
+
+
+def where(path: str) -> str:
+    """Folder shown as a hierarchy: 'Desktop > Sem3 > DBMS'."""
+    return pretty(str(Path(path).parent))
 
 
 def when(ts: float) -> str:
@@ -51,12 +58,14 @@ def render_results(reply: Reply) -> str:
     lines = [c(f"Understood: {pq.describe()}", "2")]
     lines += [c(f"  note: {n}", "33") for n in pq.notes]
     if not out.results:
-        where = f" saved {pq.date_label}" if pq.date_label else ""
-        lines.append(f"No files{where} match '{pq.topic or 'anything'}'"
+        verb = "added" if pq.time_field == "arrived" else "saved"
+        span = f" {verb} {pq.date_label}" if pq.date_label else ""
+        place = f" in {pq.folder_label or pq.known_folder or pq.folder_phrase}" if (pq.folder_label or pq.known_folder or pq.folder_phrase) else ""
+        lines.append(f"No files{place}{span} match '{pq.topic or 'anything'}'"
                      + (f" ({out.total} files indexed)." if out.total else "."))
         for r in out.outside:
             lines.append(f"\nClosest match saved at another time:\n {c(' 1.', '1')} {c(r.name, '1;36')}"
-                         f"\n    saved {when(r.modified)}   {c(str(Path(r.path).parent), '2')}")
+                         f"\n    saved {when(r.modified)}   {c(where(r.path), '2')}")
             lines.append(c("\nTry: 'open 1', 'find similar copies of it'", "2"))
         return "\n".join(lines)
     if out.weak:
@@ -64,16 +73,20 @@ def render_results(reply: Reply) -> str:
     for n, r in enumerate(out.results, start=reply.offset + 1):
         badge = c("  <- best answer", "32") if n == 1 and not out.weak and pq.sort != "relevance" else ""
         lines.append(f"\n{c(f'{n:>2}.', '1')} {c(r.name, '1;36')}{badge}")
-        lines.append(f"    saved {when(r.modified)}   {size(r.size)}   {c(str(Path(r.path).parent), '2')}")
+        stamp = (f"added {when(r.arrived)}" if pq.time_field == "arrived" and r.arrived
+                 else f"saved {when(r.modified)}")
+        lines.append(f"    {stamp}   {size(r.size)}   {c(where(r.path), '2')}")
         if r.copies:
-            where = ", ".join(str(Path(p).parent.name) for p in r.copies[:3])
-            lines.append(c(f"    +{len(r.copies)} exact cop{'y' if len(r.copies) == 1 else 'ies'} ({where})", "35"))
+            places = ", ".join(where(p) for p in r.copies[:3])
+            lines.append(c(f"    +{len(r.copies)} exact cop{'y' if len(r.copies) == 1 else 'ies'} ({places})", "35"))
+        if r.more_in_folder:
+            lines.append(c(f"    +{r.more_in_folder} more file(s) in this folder", "35"))
         if r.snippet:
             lines.append(f"    \"{r.snippet[:220]}\"")
         if pq.topic:
             lines.append(c(f"    match {r.score:.2f}  (meaning {r.meaning:.2f}, name {r.name_score:.2f}, "
                            f"keyword {r.keyword:.2f})", "2"))
-        if r.status in {"cloud", "too_big", "error", "empty"}:
+        if r.status in {"cloud", "too_big", "error", "empty", "binary", "secret"}:
             lines.append(c(f"    [{r.status}: name/date only, content not read]", "33"))
     lines.append(c("\nTry: 'find similar copies of it', 'open 1', 'show it in folder', 'more'", "2"))
     return "\n".join(lines)
@@ -83,7 +96,7 @@ def render_similar(reply: Reply) -> str:
     s = reply.similar
     t = s.target
     lines = [f"Similar to: {c(t.name, '1;36')}  (saved {when(t.modified)})",
-             c(f"            {Path(t.path).parent}", "2")]
+             c(f"            {where(t.path)}", "2")]
     if not s.groups:
         lines.append("\nNo files found.")
         return "\n".join(lines)
@@ -94,7 +107,7 @@ def render_similar(reply: Reply) -> str:
             n += 1
             pct = f"{(r.similarity or 0) * 100:.0f}%"
             lines.append(f"  {c(f'{n:>2}.', '1')} {r.name}   {c(pct, '32')}   saved {when(r.modified)}")
-            lines.append(c(f"      {Path(r.path).parent}", "2"))
+            lines.append(c(f"      {where(r.path)}", "2"))
     lines.append(c("\nTry: 'open 2', 'show 3 in folder', 'similar to 4'", "2"))
     return "\n".join(lines)
 
@@ -104,7 +117,14 @@ def cmd_index(args) -> int:
     db = dbm.connect(args.db)
     existing = dbm.roots(db)
     targets: list[str] = []
-    for folder in args.folders:
+    folders = list(args.folders)
+    if args.pc:
+        folders += fixed_drives()
+        if not dbm.excludes(db):              # sensible first-time excludes, editable later
+            dbm.set_excludes(db, default_excludes())
+    known = known_folders()
+    folders = [known.get(f.lower(), f) for f in folders]     # "index desktop downloads"
+    for folder in folders:
         root = str(Path(folder).expanduser().resolve())
         if not Path(root).is_dir():
             print(f"Not a folder: {folder}")
@@ -120,11 +140,11 @@ def cmd_index(args) -> int:
             db.execute("DELETE FROM roots WHERE path = ?", (child,))
         dbm.add_root(db, root)
         targets.append(root)
-    if not args.folders:
+    if not folders:
         targets = existing
     targets = list(dict.fromkeys(targets))
     if not targets:
-        print("Nothing to index. Usage: python -m deskfind index <folder> [<folder> ...]")
+        print("Nothing to index. Usage: python -m deskfind index <folder>... | desktop | --pc")
         return 1
 
     if not os.environ.get("DESKFIND_EMBEDDER"):
@@ -139,7 +159,82 @@ def cmd_index(args) -> int:
     print()
     for m in stats.missing_roots:
         print(f"  skipped (folder not found, kept its entries): {m}")
-    print("Done. Try:  python -m deskfind chat")
+    if stats.events and len(stats.events) <= 30:
+        from .watch import describe_events
+        print("\n".join(describe_events(stats, pretty)))
+    print("Done. Try:  python -m deskfind chat     (or keep it live:  python -m deskfind watch)")
+    return 0
+
+
+def default_excludes() -> list[str]:
+    """System and program folders: never what someone means by 'my files'."""
+    out = []
+    for drive in fixed_drives():
+        for sub in ("Windows", "Program Files", "Program Files (x86)", "ProgramData", "Recovery",
+                    "System Volume Information", "$Recycle.Bin", "Intel", "AMD", "NVIDIA", "OneDriveTemp"):
+            out.append(os.path.join(drive, sub))
+    home = Path.home()
+    out += [str(home / "AppData"), str(home / "scoop"), str(home / ".cache")]
+    out.append(str(config.default_db_path().parent))          # deskfind's own index
+    return out
+
+
+def cmd_exclude(args) -> int:
+    db = dbm.connect(args.db)
+    current = dbm.excludes(db)
+    if args.remove:
+        keep = [e for e in current if norm(e) not in {norm(str(Path(x).resolve())) for x in args.folders}]
+        dbm.set_excludes(db, keep)
+        print(f"Removed {len(current) - len(keep)} exclusion(s). Run 'deskfind index' to pick those folders up.")
+        return 0
+    if not args.folders:
+        print("Excluded folders:" if current else "Nothing excluded.")
+        for e in current:
+            print(f"  {e}")
+        return 0
+    added = [str(Path(f).expanduser().resolve()) for f in args.folders]
+    dbm.set_excludes(db, list(dict.fromkeys(current + added)))
+    dropped = 0
+    for e in added:                                   # forget what is already indexed there
+        ids = [r[0] for r in db.execute("SELECT id, path FROM files").fetchall()
+               if norm(r[1]).startswith(norm(e) + "\\") or norm(r[1]).startswith(norm(e) + "/")]
+        dbm.delete_files(db, ids)
+        dbm.delete_folders_under(db, e, set())
+        dropped += len(ids)
+    dbm.bump_version(db)
+    db.commit()
+    print(f"Excluded {len(added)} folder(s); removed {dropped:,} files from the index.")
+    return 0
+
+
+def cmd_recent(args) -> int:
+    session = _session(args)
+    print(session.recent(args.limit))
+    return 0
+
+
+def cmd_watch(args) -> int:
+    from .watch import Watcher, describe_events
+
+    db = dbm.connect(args.db)
+    roots = dbm.roots(db)
+    db.close()
+    if not roots:
+        print("Nothing indexed yet. Run:  python -m deskfind index --pc   (or a folder)")
+        return 1
+    print("Watching:", ", ".join(roots))
+    print("New, moved, renamed and deleted files are indexed within seconds. Ctrl+C to stop.", flush=True)
+
+    def report(stats):
+        if stats.events:
+            print(f"[{datetime.now():%H:%M:%S}] {len(stats.events)} change(s)")
+            print("\n".join(describe_events(stats, pretty)), flush=True)
+
+    watcher = Watcher(args.db, quiet_seconds=args.quiet, reconcile_minutes=args.reconcile, report=report)
+    try:
+        watcher.run()
+    except KeyboardInterrupt:
+        print("\nStopped.")
     return 0
 
 
@@ -169,19 +264,30 @@ def cmd_chat(args) -> int:
     print("Loading index and model...", flush=True)
     session = _session(args)
     session.searcher.embedder.encode(["warm up"])
-    print(f"{session.searcher.n} files indexed. Type 'help' for examples, 'quit' to leave.\n")
-    while True:
-        try:
-            text = input(c("deskfind> ", "1;34"))
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return 0
-        reply = session.handle(text)
-        if reply.kind == "quit":
-            return 0
-        out = render(reply)
-        if out:
-            print(out + "\n")
+    watcher = None
+    if args.watch:
+        from .watch import Watcher
+
+        watcher = Watcher(args.db)           # keeps the index current while you chat
+        watcher.start()
+    print(f"{session.searcher.n:,} files indexed{' (live)' if watcher else ''}. "
+          "Type 'help' for examples, 'quit' to leave.\n")
+    try:
+        while True:
+            try:
+                text = input(c("deskfind> ", "1;34"))
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
+            reply = session.handle(text)
+            if reply.kind == "quit":
+                return 0
+            out = render(reply)
+            if out:
+                print(out + "\n")
+    finally:
+        if watcher:
+            watcher.stop()
 
 
 def cmd_stats(args) -> int:
@@ -218,10 +324,25 @@ def main(argv=None) -> int:
     parser.add_argument("--llm", action="store_true", help="use a local Ollama model to understand queries")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("index", help="add folders and (re)index them; no folder = rescan all")
+    p = sub.add_parser("index", help="add folders (or 'desktop', 'downloads', --pc) and index; none = rescan all")
     p.add_argument("folders", nargs="*")
+    p.add_argument("--pc", action="store_true", help="index every local drive (system folders excluded)")
     p.add_argument("--rebuild", action="store_true", help="re-read every file")
     p.set_defaults(func=cmd_index)
+
+    p = sub.add_parser("exclude", help="list, add or remove (--remove) excluded folders")
+    p.add_argument("folders", nargs="*")
+    p.add_argument("--remove", action="store_true")
+    p.set_defaults(func=cmd_exclude)
+
+    p = sub.add_parser("recent", help="recently added, moved, renamed and deleted files")
+    p.add_argument("--limit", type=int, default=25)
+    p.set_defaults(func=cmd_recent)
+
+    p = sub.add_parser("watch", help="keep the index up to date live")
+    p.add_argument("--quiet", type=float, default=2.0, help="seconds of calm before rescanning a folder")
+    p.add_argument("--reconcile", type=float, default=15.0, help="minutes between full safety scans")
+    p.set_defaults(func=cmd_watch)
 
     p = sub.add_parser("ask", help='one question, e.g. ask "last lab manual in nov"')
     p.add_argument("query", nargs="+")
@@ -231,7 +352,9 @@ def main(argv=None) -> int:
     p.add_argument("path")
     p.set_defaults(func=cmd_similar)
 
-    sub.add_parser("chat", help="interactive search with memory").set_defaults(func=cmd_chat)
+    p = sub.add_parser("chat", help="interactive search with memory")
+    p.add_argument("--watch", action="store_true", help="also watch for file changes while chatting")
+    p.set_defaults(func=cmd_chat)
     sub.add_parser("stats", help="what is indexed").set_defaults(func=cmd_stats)
 
     p = sub.add_parser("remove-root", help="stop indexing a folder")

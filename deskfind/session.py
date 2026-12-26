@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, replace
 from datetime import datetime
 
+from . import db as dbm
+from .places import pretty
 from .query_parser import ParsedQuery, understand
 from .search import Result, Searcher, SearchOutcome, SimilarOutcome
 
@@ -20,6 +23,11 @@ Ask in plain English, for example:
   open it  /  open 2                 (opens with the default app)
   show it in folder                  (selects it in Explorer)
   only pdfs  /  only last week       (narrows the previous search)
+  only on desktop / only in sem3 folder
+  what did I add to my desktop today
+  the pdf I downloaded yesterday
+  lab manual in my dbms folder
+  recent changes  /  history of it   (new, moved, renamed, deleted files)
   more                               (next page of results)
   latest python notebook from last week
   ml assignment between oct and nov
@@ -70,6 +78,14 @@ class Session:
         text = text.strip()
         if not text:
             return Reply("message")
+        low = text.lower().strip(" ?!.")
+        if re.fullmatch(r"(?:show\s+)?(?:recent|latest)\s+(?:changes|activity|events)|what(?:'s| is| has)?\s+(?:new|changed)"
+                        r"(?:\s+(?:today|recently|lately))?|changes|activity", low):
+            return Reply("message", self.recent())
+        m = re.fullmatch(r"(?:show\s+)?(?:the\s+)?history(?:\s+of)?(?:\s+(it|this|that|#?\d+))?|where\s+was\s+(it|#?\d+)\s+before", low)
+        if m:
+            ref = (m.group(1) or m.group(2) or "it").lstrip("#")
+            return Reply("message", self.history(int(ref) if ref.isdigit() else None))
         pq = understand(text, self.now(), self.use_llm)
         if pq.action == "quit":
             return Reply("quit")
@@ -122,6 +138,12 @@ class Session:
             merged.date_from, merged.date_to, merged.date_label = pq.date_from, pq.date_to, pq.date_label
         if pq.sort != "relevance":
             merged.sort = pq.sort
+        if pq.known_folder or pq.folder_phrase:
+            merged.known_folder, merged.folder_phrase = pq.known_folder, pq.folder_phrase
+            merged.folder_ids, merged.folder_label = None, ""
+        if pq.time_field == "arrived":
+            merged.time_field = "arrived"
+        merged.notes = []
         return self._find(merged)
 
     def _pick(self, pq: ParsedQuery) -> tuple[Result | None, str]:
@@ -163,6 +185,39 @@ class Session:
         verb = "Showing in Explorer" if pq.action == "reveal" else "Opened"
         return Reply("message", f"{verb}: {target.path}")
 
+    def recent(self, limit: int = 25) -> str:
+        rows = self.searcher.db.execute(
+            "SELECT time, action, path, old_path FROM events ORDER BY time DESC, id DESC LIMIT ?", (limit,)).fetchall()
+        if not rows:
+            return ("No changes recorded yet. Changes are tracked from the second scan on: run "
+                    "'deskfind index' again later, or keep 'deskfind watch' running.")
+        lines = ["Recent changes:"]
+        for t, action, path, old in rows:
+            line = f"  {datetime.fromtimestamp(t):%d %b %H:%M}  {action:<8} {pretty(path)}"
+            if old and action in {"moved", "renamed"}:
+                line += f"\n{'':26}was {pretty(old)}"
+            lines.append(line)
+        return "\n".join(lines)
+
+    def history(self, target: int | None = None) -> str:
+        if target is not None:
+            if not 1 <= target <= len(self.results):
+                return f"There is no result #{target}."
+            res = self.results[target - 1]
+        elif self.focus is None:
+            return "Find a file first, then ask for its history."
+        else:
+            res = self.focus
+        rows = self.searcher.db.execute(
+            "SELECT time, action, path, old_path FROM events WHERE file_id = ? ORDER BY time", (res.id,)).fetchall()
+        lines = [f"History of {res.name}:",
+                 f"  {datetime.fromtimestamp(res.created):%d %b %Y %H:%M}  created (per Windows)"]
+        for t, action, path, old in rows:
+            detail = f"{pretty(old)}  ->  {pretty(path)}" if old else pretty(path)
+            lines.append(f"  {datetime.fromtimestamp(t):%d %b %Y %H:%M}  {action:<8} {detail}")
+        lines.append(f"  now at {pretty(res.path)}")
+        return "\n".join(lines)
+
     def stats(self) -> str:
         db = self.searcher.db
         total = db.execute("SELECT COUNT(*) FROM files").fetchone()[0]
@@ -170,9 +225,15 @@ class Session:
         by_ext = db.execute("SELECT ext, COUNT(*) FROM files GROUP BY ext ORDER BY 2 DESC LIMIT 8").fetchall()
         roots = [r[0] for r in db.execute("SELECT path FROM roots ORDER BY path")]
         model = db.execute("SELECT value FROM meta WHERE key = 'embed_model'").fetchone()
-        lines = [f"Files indexed: {total}",
-                 "By status:  " + ", ".join(f"{s} {c}" for s, c in by_status),
-                 "Top types:  " + ", ".join(f"{e} {c}" for e, c in by_ext),
+        tiers = dict(db.execute("SELECT tier, COUNT(*) FROM files GROUP BY tier").fetchall())
+        folders = db.execute("SELECT COUNT(*) FROM folders").fetchone()[0]
+        excluded = dbm.excludes(db)
+        lines = [f"Files indexed: {total:,}  (content read: {tiers.get('content', 0):,}, "
+                 f"name/date only: {tiers.get('name', 0):,})  in {folders:,} folders",
+                 "By status:  " + ", ".join(f"{s} {c:,}" for s, c in by_status),
+                 "Top types:  " + ", ".join(f"{e or '(none)'} {c:,}" for e, c in by_ext),
                  f"Embedding model: {model[0] if model else '-'}",
-                 "Folders:", *[f"  {r}" for r in roots]]
+                 "Roots:", *[f"  {r}" for r in roots]]
+        if excluded:
+            lines += ["Excluded:", *[f"  {e}" for e in excluded]]
         return "\n".join(lines)

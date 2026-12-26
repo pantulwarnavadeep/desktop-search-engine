@@ -16,8 +16,11 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 class SentenceTransformerEmbedder:
     def __init__(self, model_name: str = config.EMBED_MODEL):
+        import threading
+
         self.name = model_name
         self._model = None
+        self._lock = threading.Lock()      # chat and the live watcher may share one model
 
     def _load(self):
         if self._model is None:
@@ -35,10 +38,11 @@ class SentenceTransformerEmbedder:
     def encode(self, texts: list[str]) -> np.ndarray:
         if not texts:
             return np.zeros((0, 384), dtype=np.float32)
-        vecs = self._load().encode(
-            texts, batch_size=64, normalize_embeddings=True,
-            convert_to_numpy=True, show_progress_bar=False,
-        )
+        with self._lock:
+            vecs = self._load().encode(
+                texts, batch_size=64, normalize_embeddings=True,
+                convert_to_numpy=True, show_progress_bar=False,
+            )
         return vecs.astype(np.float32)
 
 

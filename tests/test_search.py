@@ -6,7 +6,7 @@ from pathlib import Path
 
 from deskfind import config
 from deskfind.features import copy_stem
-from deskfind.indexer import _prepare, index_roots, iter_files
+from deskfind.indexer import Item, _prepare, classify, index_roots, iter_files
 from deskfind.search import Searcher
 from deskfind.session import Session
 
@@ -117,7 +117,9 @@ def test_cloud_only_files_are_not_downloaded(tmp_path):
     f.write_bytes(b"%PDF-1.4 placeholder")
     st = types.SimpleNamespace(st_size=10, st_mtime=1.0, st_ctime=1.0, st_birthtime=1.0,
                                st_file_attributes=config.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
-    rec, card, pieces, text = _prepare(f, str(tmp_path), st)
+    tier, status = classify(f.name, ".pdf", st, set())
+    item = Item(str(f), f.name, ".pdf", st, folder_id=1, tier=tier, status=status)
+    rec, card, pieces, text = _prepare(item, str(tmp_path), None, include_arrived=True)
     assert rec["status"] == "cloud" and rec["byte_hash"] is None and text == ""
     assert "lab manual" in card.lower()                      # still findable by name
 

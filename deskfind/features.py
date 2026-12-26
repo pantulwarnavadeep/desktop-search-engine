@@ -44,9 +44,12 @@ def minhash_signature(ws: list[str]) -> bytes | None:
     if len(ws) < config.MIN_WORDS_FOR_FINGERPRINT:
         return None
     k = config.SHINGLE_SIZE
-    shingles = {" ".join(ws[i : i + k]).encode() for i in range(len(ws) - k + 1)}
+    shingles = list({" ".join(ws[i : i + k]).encode() for i in range(len(ws) - k + 1)})
     mh = MinHash(num_perm=config.NUM_PERM, seed=1)
-    mh.update_batch(list(shingles))
+    # update_batch builds a (shingles x permutations) array: feed it in slices so a
+    # million-word file needs a few MB, not gigabytes. The signature is identical.
+    for i in range(0, len(shingles), 4096):
+        mh.update_batch(shingles[i : i + 4096])
     return mh.hashvalues.astype(np.uint64).tobytes()
 
 
