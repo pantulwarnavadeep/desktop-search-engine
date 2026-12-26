@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import os
 import sys
 from datetime import datetime
@@ -51,7 +52,38 @@ def render(reply: Reply) -> str:
         return render_results(reply)
     if reply.kind == "similar":
         return render_similar(reply)
+    if reply.kind == "inside":
+        return render_inside(reply)
     return ""
+
+
+def _terminal_snippet(snippet_html: str) -> str:
+    import html as html_
+
+    return html_.unescape(re.sub(r"<b>(.*?)</b>", lambda m: c(m.group(1), "1;33"), snippet_html))
+
+
+def render_inside(reply: Reply) -> str:
+    out = reply.inside
+    took = f"{out.seconds:.1f} s" + (f", {out.read} read now" if out.read else ", all from memory")
+    lines = [c(f"Looked inside {out.looked} file{'s' if out.looked != 1 else ''} for '{out.phrase}' ({took})", "2")]
+    if not out.hits:
+        lines.append(f"No page mentions '{out.phrase}'.")
+    elif out.meaning_only:
+        lines.append(c(f"No page has those words. Closest in meaning:", "33"))
+    kinds = {"exact": "exact", "words": "all the words", "close": "close spelling", "meaning": "closest in meaning"}
+    for n, (hit, r) in enumerate(zip(out.hits, reply.items or []), 1):
+        more = f", {hit.pages} pages match" if hit.pages > 1 else ""
+        lines.append(f"\n{c(f'{n:>2}.', '1')} {c(r.name, '1;36')}   {c(hit.page, '1')}   {c(kinds[hit.kind] + more, '2')}")
+        lines.append(f"    {_terminal_snippet(hit.snippet)}")
+        lines.append(c(f"    {where(r.path)}", "2"))
+    for path, why in out.skipped:
+        lines.append(c(f"  skipped {Path(path).name}: {why}", "33"))
+    if out.handwriting:
+        lines.append(c(f"\n{len(out.handwriting)} file(s) have handwritten pages not read yet. "
+                       "Say 'read handwriting' to read them too (slow: a local vision model).", "33"))
+    lines.append(c("\nTry: 'open 1', 'show 2 in folder', 'the one that mentions ...' again to narrow, 'back'", "2"))
+    return "\n".join(lines)
 
 
 def render_results(reply: Reply) -> str:
@@ -489,10 +521,63 @@ def _session(args) -> Session:
     return Session(Searcher(db), use_llm=args.llm)
 
 
+def _ensure_indexed(db, folder: str) -> str | None:
+    """The folder as indexed (indexing it first if needed, and keeping it); None if not a folder."""
+    root = str(Path(folder).expanduser().resolve())
+    if not Path(root).is_dir():
+        return None
+    existing = dbm.roots(db)
+    if not any(e.lower() == root.lower() or _under(root, e) for e in existing):
+        print(f"{root} is not indexed yet; reading it now (it stays in deskfind and is kept up to date).",
+              flush=True)
+        for child in [e for e in existing if _under(e, root)]:
+            db.execute("UPDATE files SET root = ? WHERE root = ?", (root, child))
+            db.execute("DELETE FROM roots WHERE path = ?", (child,))
+        dbm.add_root(db, root)
+        index_roots(db, [root], progress=lambda st: print(f"\r  {st.summary()}    ", end="", flush=True))
+        print()
+    return root
+
+
 def cmd_ask(args) -> int:
     session = _session(args)
-    print(render(session.handle(" ".join(args.query))))
+    folder = None
+    if args.inside_folder:
+        folder = _ensure_indexed(session.searcher.db, args.inside_folder)
+        if folder is None:
+            print(f"Not a folder: {args.inside_folder}")
+            return 1
+    print(render(session.handle(" ".join(args.query), folder=folder)))
     return 0
+
+
+def cmd_inside(args) -> int:
+    """Look inside the given files (folders: the files directly in them) for a phrase."""
+    session = _session(args)
+    paths = []
+    for raw in args.paths:
+        p = Path(raw).expanduser().resolve()
+        if p.is_dir():                                    # only kinds of file it can read
+            from .inside import READABLE
+
+            paths += sorted(str(f) for f in p.iterdir() if f.is_file()
+                            and (f.suffix.lower() in READABLE or f.suffix.lower() in config.SUPPORTED))
+        elif p.is_file():
+            paths.append(str(p))
+        else:
+            print(f"Not found: {raw}")
+    if not paths:
+        return 1
+    if len(paths) > config.INSIDE_MAX_FILES:
+        print(c(f"Looking inside the first {config.INSIDE_MAX_FILES} of {len(paths)} files.", "33"))
+
+    def progress(done, total, name, detail):
+        print(f"\r  {done}/{total} {name[:40]} {detail}".ljust(90)[:90], end="", flush=True)
+
+    reply = session.inside(args.phrase, paths, handwriting=args.handwriting, progress=progress)
+    print("\r" + " " * 90 + "\r", end="")
+    print(render(reply))
+    return 0 if reply.kind == "inside" and reply.inside.hits else 1
 
 
 def cmd_similar(args) -> int:
@@ -735,7 +820,15 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("ask", help='one question, e.g. ask "last lab manual in nov"')
     p.add_argument("query", nargs="+")
+    p.add_argument("--in", dest="inside_folder", metavar="FOLDER",
+                   help="only search in this folder (indexed first if it is new)")
     p.set_defaults(func=cmd_ask)
+
+    p = sub.add_parser("inside", help='read files completely and find a phrase: inside "ER diagram" FILE...')
+    p.add_argument("phrase")
+    p.add_argument("paths", nargs="+", metavar="FILE_OR_FOLDER")
+    p.add_argument("--handwriting", action="store_true", help="also read handwritten pages (slow, local vision model)")
+    p.set_defaults(func=cmd_inside)
 
     p = sub.add_parser("similar", help="copies / versions of a given file")
     p.add_argument("path")

@@ -78,6 +78,22 @@ CREATE TABLE IF NOT EXISTS transcript_pages (
     PRIMARY KEY (byte_hash, page)
 );
 
+-- "Look inside": every page of files someone looked into, keyed by the file's bytes, so
+-- asking again is instant and a changed file is read afresh. Kept across index rebuilds.
+CREATE TABLE IF NOT EXISTS deep_files (
+    byte_hash TEXT PRIMARY KEY,
+    pages     INTEGER NOT NULL,
+    read_at   REAL NOT NULL,
+    used      REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS deep_pages (
+    byte_hash TEXT NOT NULL,
+    page      INTEGER NOT NULL,
+    label     TEXT NOT NULL,
+    text      TEXT NOT NULL,
+    source    TEXT NOT NULL,
+    PRIMARY KEY (byte_hash, page)
+);
 CREATE TABLE IF NOT EXISTS events (
     id        INTEGER PRIMARY KEY,
     time      REAL NOT NULL,

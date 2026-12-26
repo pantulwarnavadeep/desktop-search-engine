@@ -79,6 +79,11 @@ def _docx(path: Path) -> str:
 
 
 def _pptx(path: Path) -> str:
+    return "\n".join(pptx_slides(path))
+
+
+def pptx_slides(path: Path) -> list[str]:
+    """The text of each slide (shapes, tables, groups, speaker notes)."""
     from pptx import Presentation
     from pptx.enum.shapes import MSO_SHAPE_TYPE
 
@@ -93,30 +98,38 @@ def _pptx(path: Path) -> str:
                 for cell in row.cells:
                     yield cell.text
 
-    parts = []
+    slides = []
     for slide in Presentation(str(path)).slides:
+        parts = []
         for shape in slide.shapes:
             parts.extend(shape_text(shape))
         if slide.has_notes_slide:
             parts.append(slide.notes_slide.notes_text_frame.text)
-    return "\n".join(parts)
+        slides.append("\n".join(parts))
+    return slides
 
 
 def _xlsx(path: Path) -> str:
+    return "\n".join(f"{title}\n{text}" for title, text in xlsx_sheets(path))
+
+
+def xlsx_sheets(path: Path, max_rows: int = 2000) -> list[tuple[str, str]]:
+    """(sheet name, its cells as text) for each sheet."""
     from openpyxl import load_workbook
 
     wb = load_workbook(str(path), read_only=True, data_only=True)
-    parts = []
+    sheets = []
     try:
         for ws in wb.worksheets:
-            parts.append(ws.title)
-            for row in ws.iter_rows(values_only=True, max_row=2000):
+            rows = []
+            for row in ws.iter_rows(values_only=True, max_row=max_rows):
                 cells = [str(v) for v in row if v is not None]
                 if cells:
-                    parts.append(" ".join(cells))
+                    rows.append(" ".join(cells))
+            sheets.append((ws.title, "\n".join(rows)))
     finally:
         wb.close()
-    return "\n".join(parts)
+    return sheets
 
 
 def _ipynb(path: Path) -> str:

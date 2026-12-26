@@ -141,8 +141,21 @@ python -m deskfind tray                  # or: tray --hotkey ctrl+shift+f (remem
 | Drag the edge or the text lines | move the box; it opens there next time, also after a restart |
 | Double-click the edge | put it back in the middle |
 | Ctrl+M, or the microphone in the box | speak instead of typing (see below) |
+| **+**, or Ctrl+O | search one folder only (a new folder is read first, then kept); also "Look inside files..." and your last 5 folders |
+| Drop a folder / files on the box | search that folder / look inside those files |
+| Ctrl+F, or *Look inside these files* | find words inside the files you just found (see below) |
+| Esc, Backspace in an empty box, or ✕ on a tag | go back one step (Esc also stops a running look-inside) |
 
 If Alt+Space is taken by another app, it uses Ctrl+Shift+Space and says so. Starting it a second time just opens the first one's box. Measured with a 62,539-file index: ready 3 s after start, 304 MB; the first search takes 0.38 s (it loads the model), later ones about 150 ms. The model is unloaded after 10 idle minutes (460 MB back to 315 MB) and reloads in 0.3 s. The window follows Windows' light or dark mode.
+
+**Look inside the files you found.** Ask for *"lab manuals this month"*, get 10, then press Ctrl+F (or click *Look inside these files*) and type the words you remember, e.g. `ER diagram`. Or just say it: *"the one that mentions ER diagram"*, *"which one has stored procedures"*. deskfind reads every page of those files (pdf pages, slides, sheets, parts of Word files; scans and photos through Windows OCR) and lists the files that have the words, with the page and the passage in bold:
+
+```
+DBMS_Lab_Manual.pdf   p. 3 · exact words
+Experiment 3: draw the **ER diagram** of the library and apply 3NF normalization.
+```
+
+It prefers the exact words, then all the words on one page, then a close spelling (*normalisation* finds *normalization*), and only if none of those, the passage closest in meaning (labelled so). Ask again to narrow further; Esc or `back` goes back to the full list. Each page is read once: asking again is instant, and a changed file is read afresh (the text is kept in the index for 120 days). Online-only OneDrive files are skipped, never downloaded. Pages that look handwritten aren't guessed at: a button *Also read handwriting in N files (slow)* reads them with the local vision model (see OCR), only when you click it. In the terminal: `python -m deskfind inside "ER diagram" <files or folders>`, and `python -m deskfind ask --in <folder> "lab manual"` searches one folder (reading it first if it's new).
 
 **Speak instead of typing.** Click the microphone at the right of the box (or press Ctrl+M) and say what you want, e.g. *"find the last lab manual I saved in November"*. It stops listening when you pause (or click the mic again), writes down what you said and searches. Follow-ups work by voice too: *"similar to two"* becomes `similar to 2`, *"open the second one"* becomes `open 2`. The words are worked out on this PC by [Whisper](https://github.com/openai/whisper) base on ONNX Runtime (8-bit, about 100 MB, 0.3 s per question here); no sound leaves the PC. The installed app includes the model; from source, run `python -m deskfind voice convert` once (it converts the copy in your Hugging Face cache, or use `voice download`).
 
@@ -201,6 +214,8 @@ The model files (`model.onnx`, `tokenizer.json`, 92 MB) live in `%USERPROFILE%\.
 | `lab manual in my dbms folder`, `photos in downloads`, `videos on A drive` | searches one folder tree |
 | `recent changes`, `history of it` | new / moved / renamed / deleted files |
 | `more` | next page of results |
+| `the one that mentions ER diagram`, `which one has triggers`, `inside: round robin` | reads every page of the files just found and lists those with the words, page and passage |
+| `read handwriting`, `back` | also read handwritten pages (slow) / go back to the files from before |
 | `latest python notebook`, `slides I made yesterday` | file-type filters |
 | `ml assignment between oct and nov`, `before nov 2025`, `3 days ago`, `last month` | date phrases |
 
@@ -273,6 +288,7 @@ deskfind/
   watch.py         live updates: watcher + on-demand worker process, lock, start at login
   tray.py          the desktop app: tray icon, Alt+Space search box, watcher in the same process
   voice.py         speaking instead of typing: microphone, Whisper on ONNX Runtime, spoken follow-ups
+  inside.py        looking inside files: every page read (OCR for pictures), exact/word/spelling/meaning matches, page cache
   ocr.py           scanned PDFs: Windows OCR (printed) and a local vision model (handwriting)
   handwriting.py   the handwriting queue: fewest pages first, every page saved, resumable
   autoocr.py       idle-time handwriting OCR in the watcher; loads/unloads the model in LM Studio
@@ -283,7 +299,7 @@ deskfind/
   db.py            SQLite schema (roots, folders, files, events, chunks, FTS5, trigram names)
   demo.py          builds the sample student folder used in the demo and tests
 packaging/          build.py, PyInstaller recipe, Inno Setup script, app/CLI entry points
-tests/             130 tests; offline, about 20 s
+tests/             167 tests; offline, about 25 s
 ```
 
 ## Building the installer
@@ -303,7 +319,7 @@ pip install pytest
 python -m pytest -q
 ```
 
-The tests build the demo folder in a temp directory and index it with the offline hashing embedder, so they need no model download. They cover date parsing, follow-up commands, "last lab manual in Nov", all copy groups, incremental re-indexing, unplugged drives and OneDrive placeholders. They also cover the folder tree, moves and renames, "added" time, folder-scoped questions, secrets, bulk and program folders, exclusions, a live watcher picking up a new file, scanned-PDF OCR, and handwriting runs that resume page by page and pause when you come back. Voice tests feed recorded sound (never the real microphone): when listening stops, spoken follow-ups, Whisper's features against its own feature extractor, and real transcription of Windows' offline voice.
+The tests build the demo folder in a temp directory and index it with the offline hashing embedder, so they need no model download. They cover date parsing, follow-up commands, "last lab manual in Nov", all copy groups, incremental re-indexing, unplugged drives and OneDrive placeholders. They also cover the folder tree, moves and renames, "added" time, folder-scoped questions, secrets, bulk and program folders, exclusions, a live watcher picking up a new file, scanned-PDF OCR, and handwriting runs that resume page by page and pause when you come back. Voice tests feed recorded sound (never the real microphone): when listening stops, spoken follow-ups, Whisper's features against its own feature extractor, and real transcription of Windows' offline voice. Look-inside tests check the right file and page for exact words, all words on one page, close spellings and meaning, scans read by OCR, handwriting read only when asked, the page cache, skipped files, stopping, and the box's +, tags, Ctrl+F, Esc/Backspace and dropped files.
 
 ## Measured performance (CPU-only laptop)
 
@@ -322,7 +338,7 @@ Whole PC, two drives: 62,545 files in 2,834 folders, of which 6,537 documents we
 
 ## Limitations and next steps
 
-- Photos and screenshots (`.png`, `.jpg`) are not OCR'd yet, only scanned PDFs. Handwriting needs a local vision model: run `deskfind ocr`, or turn on `deskfind ocr auto` and leave the PC idle with enough free RAM.
+- Photos and screenshots (`.png`, `.jpg`) are not OCR'd when indexing, only scanned PDFs; looking inside them (Ctrl+F) does read them. Looking inside reads up to 30 files and 1,000 pages at a time. Handwriting needs a local vision model: run `deskfind ocr`, or turn on `deskfind ocr auto` and leave the PC idle with enough free RAM.
 - Dates are file-system dates. Files from WhatsApp or Google Drive get the download time as their "saved" date.
 - Thresholds were tuned on the demo folder. Build a set of about 20 real queries with known answers and tune against it.
 - All vectors are held in memory (about 100 MB for 50,000 files). Beyond a few hundred thousand files: `MinHashLSH` and an HNSW index (FAISS or sqlite-vec).

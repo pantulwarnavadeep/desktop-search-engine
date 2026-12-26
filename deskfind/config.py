@@ -154,3 +154,11 @@ SAME_CONTENT_JACCARD = 0.90
 EDITED_JACCARD = 0.45
 RELATED_COSINE = 0.70
 MAX_RELATED = 10
+
+# "Look inside" (inside.py): reading a few files completely, on demand
+INSIDE_MAX_FILES = 30                   # files looked into at once (a search's best 30)
+INSIDE_MAX_PAGES = 1000                 # pages per file
+INSIDE_MAX_CHARS = 3_000_000            # text per non-PDF file
+INSIDE_CACHE_DAYS = 120                 # page texts not looked at for this long are forgotten
+INSIDE_MEANING_PASSAGES = 40            # passages per file compared by meaning when no words match
+INSIDE_MEANING_MIN = 0.35               # ...and how close one must be to be shown as "closest"

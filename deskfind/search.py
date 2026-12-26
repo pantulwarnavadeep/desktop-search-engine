@@ -193,9 +193,29 @@ class Searcher:
             stack.extend(self.children.get(f, ()))
         return out
 
+    def folder_id(self, path: str) -> int | None:
+        return self.folder_by_path.get(norm(str(Path(path))))
+
+    def result_for_path(self, path: str) -> Result | None:
+        self.refresh()
+        file_id = self.id_for_path(path)
+        return self.result(self.pos[file_id]) if file_id is not None and file_id in self.pos else None
+
     def resolve_places(self, pq: ParsedQuery) -> None:
-        """Turn 'on desktop' / 'in my dbms lab folder' / 'on A: drive' into folder ids."""
-        if pq.folder_ids is not None or not (pq.known_folder or pq.folder_phrase):
+        """Folder words ('on desktop', 'in my dbms folder', 'on A: drive') and a chosen folder -> folder ids."""
+        if pq.folder_ids is not None:
+            return
+        self._resolve_words(pq)
+        if pq.scope_folder:
+            fid = self.folder_id(pq.scope_folder)
+            scope = self._subtree([fid]) if fid is not None else set()
+            if fid is None:
+                pq.notes.append(f"{pretty(pq.scope_folder)} is not indexed yet")
+            pq.folder_ids = scope if pq.folder_ids is None else pq.folder_ids & scope
+            pq.folder_label = (f"{pq.folder_label}, " if pq.folder_label else "") + pretty(pq.scope_folder)
+
+    def _resolve_words(self, pq: ParsedQuery) -> None:
+        if not (pq.known_folder or pq.folder_phrase):
             return
         if pq.known_folder:
             path = known_folders().get(pq.known_folder)

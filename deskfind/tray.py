@@ -26,12 +26,13 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QSettings, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
                                QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
-                               QPushButton, QRadioButton, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget)
+                               QPushButton, QRadioButton, QSizePolicy, QSystemTrayIcon, QToolButton, QVBoxLayout,
+                               QWidget)
 
 from . import config, db as dbm
 from .places import pretty
@@ -84,6 +85,7 @@ class Engine(QObject):
 
     replied = Signal(int, object)        # request id, Reply (or an Exception)
     status = Signal(str)
+    progress = Signal(str)               # while looking inside files: what it is reading
 
     def __init__(self, db_path: Path, sync: bool = False, session_factory=None):
         super().__init__()
@@ -93,6 +95,7 @@ class Engine(QObject):
         self.session = None
         self.last_used = time.time()
         self._next = 0
+        self._cancel = threading.Event()
 
     def _submit(self, fn, *args) -> None:
         if self._pool is None:
@@ -119,18 +122,45 @@ class Engine(QObject):
             log.exception("could not load the index")
             self.status.emit(f"Could not load the index: {err}")
 
-    def ask(self, text: str) -> int:
+    def _request(self, what: str, call) -> int:
         self._next += 1
-        self._submit(self._run, self._next, text)
+        self._cancel = threading.Event()
+        self._submit(self._run, self._next, what, call, self._cancel)
         return self._next
 
-    def _run(self, request: int, text: str) -> None:
+    def ask(self, text: str, folder: str | None = None) -> int:
+        return self._request(text, lambda s, cancel: s.handle(text, folder=folder))
+
+    def inside(self, phrase: str, paths: list[str] | None = None, again: bool = False) -> int:
+        """Look inside files; `again`: instead of the last look-inside (other words, same files)."""
+        def call(s, cancel):
+            if again and s._back:
+                s.back()
+            return s.inside(phrase, paths, progress=self._progress, cancel=cancel)
+        return self._request(f"inside: {phrase}", call)
+
+    def with_handwriting(self) -> int:
+        return self._request("read handwriting", lambda s, cancel: s.with_handwriting(self._progress, cancel))
+
+    def back(self) -> int:
+        return self._request("back", lambda s, cancel: s.back())
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def _progress(self, done: int, total: int, name: str, detail: str) -> None:
+        if name:
+            self.progress.emit(f"Reading {done + 1} of {total}: {name}" + (f" ({detail})" if detail else ""))
+        else:
+            self.progress.emit("Looking for the words...")
+
+    def _run(self, request: int, what: str, call, cancel) -> None:
         self.last_used = time.time()
         self._load()
         try:
-            reply = self.session.handle(text) if self.session else RuntimeError("no index loaded")
+            reply = call(self.session, cancel) if self.session else RuntimeError("no index loaded")
         except Exception as err:
-            log.exception("search failed: %s", text)
+            log.exception("search failed: %s", what)
             reply = err
         self.replied.emit(request, reply)
 
@@ -293,14 +323,62 @@ def stylesheet(dark: bool) -> str:
     QListWidget::item {{ border-radius: 6px; margin: 1px 0; }}
     QListWidget::item:selected {{ background: {c['sel']}; }}
     QListWidget::item:hover:!selected {{ background: {c['panel']}; }}
+    QToolButton#plus {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['line']};
+                        border-radius: 8px; font-size: 20px; min-width: 40px; min-height: 40px; }}
+    QToolButton#plus:hover {{ border-color: {c['accent']}; }}
+    QToolButton#plus::menu-indicator {{ image: none; }}
+    QPushButton#scope {{ background: {c['sel']}; color: {c['text']}; border: none; border-radius: 12px;
+                         padding: 4px 10px; font-size: 12px; }}
+    QPushButton#scope:hover {{ background: {c['accent']}; color: #ffffff; }}
+    QPushButton#action {{ background: transparent; color: {c['accent']}; border: 1px solid {c['line']};
+                          border-radius: 6px; padding: 3px 10px; font-size: 12px; }}
+    QPushButton#action:hover {{ border-color: {c['accent']}; }}
     """, c
+
+
+# A typed command keeps working while looking inside files ("open 2", "back", ...).
+_COMMAND_RE = re.compile(
+    r"(?:open|show|reveal)(?:\s+(?:it|#?\d+))?(?:\s+in\s+(?:the\s+)?(?:folder|explorer))?"
+    r"|(?:find\s+)?similar(?:\s+copies)?(?:\s+(?:to|of)\s+(?:it|#?\d+))?|history(?:\s+of\s+(?:it|#?\d+))?"
+    r"|more|(?:also\s+)?read\s+(?:the\s+)?handwriting(?:\s+too)?", re.IGNORECASE)
+KINDS = {"exact": "exact words", "words": "all the words", "close": "close spelling", "meaning": "closest in meaning"}
+
+
+def folder_indexed(db_path: Path, folder: str) -> bool:
+    from .indexer import _under
+
+    db = dbm.connect(db_path)
+    try:
+        roots = dbm.roots(db)
+    finally:
+        db.close()
+    return any(r.lower() == folder.lower() or _under(folder, r) for r in roots)
+
+
+def files_in(folder: str) -> list[str]:
+    """The readable files directly in a folder (for "look inside" on a dropped folder of files)."""
+    from .inside import READABLE
+
+    try:
+        return sorted(str(f) for f in Path(folder).iterdir() if f.is_file()
+                      and (f.suffix.lower() in READABLE or f.suffix.lower() in config.SUPPORTED))
+    except OSError:
+        return []
 
 
 class SearchWindow(QWidget):
     """A Spotlight-style box: type, Enter to search, Enter again to open.
 
     Drag it by its edge or its text lines to move it; it opens there next time (also after a
-    restart). Double-click the edge to put it back in the middle."""
+    restart). Double-click the edge to put it back in the middle.
+
+    Where it looks is shown as tags before the text box: a folder (the + button, Ctrl+O, or
+    drop a folder on the box), files to look inside (+, or drop files), or "inside" the files
+    just found (Ctrl+F, the Look inside button, or "the one that mentions ..."). Tags stack;
+    ✕, Backspace in an empty box, or Esc go back one step."""
+
+    index_folder = Signal(str)           # a folder chosen with + that is not indexed yet
+    add_folders = Signal()               # + > Add folders to deskfind...
 
     def __init__(self, engine: Engine, hotkey: str = DEFAULT_HOTKEY, settings_path: Path | None = None,
                  listener: Listener | None = None):
@@ -313,9 +391,15 @@ class SearchWindow(QWidget):
         self._drag = None                                           # cursor offset while dragging
         self._moved = False
         self._pending = None
+        self._pending_scope = None           # the tag a pending look-inside answers, "back", or None
         self._last_text = None
         self._hide_after = False
+        self._dialog = False                 # a file dialog is open: don't hide when we lose focus
+        self.scopes: list[dict] = []         # tags: {"kind": folder|files|inside, "value", "label", "done"}
+        self._shown = None                   # kind of the answer on show
+        self._handwriting_files = 0
         self.setWindowTitle("deskfind")
+        self.setAcceptDrops(True)
         self.setAttribute(Qt.WA_TranslucentBackground)
         css, self.colors = stylesheet(dark_mode())
         self.setStyleSheet(css)
@@ -352,7 +436,34 @@ class SearchWindow(QWidget):
         self.list.customContextMenuRequested.connect(self._menu)
         self.footer = QLabel(textFormat=Qt.RichText, wordWrap=True)   # a long status wraps, never widens the box
         self.footer.setStyleSheet("font-size: 11px;")
-        for w in (self.input, self.info, self.list, self.footer):
+        self.plus = QToolButton(objectName="plus", text="+")
+        self.plus.setToolTip("Search in a folder, or look inside files (Ctrl+O)")
+        self.plus.setPopupMode(QToolButton.InstantPopup)
+        self.plus.setCursor(Qt.PointingHandCursor)
+        self.plus_menu = QMenu(self)
+        self.plus_menu.aboutToShow.connect(self._fill_plus_menu)
+        self.plus.setMenu(self.plus_menu)
+        self.tags = QHBoxLayout()
+        self.tags.setSpacing(4)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(self.plus)
+        row.addLayout(self.tags)
+        row.addWidget(self.input, 1)
+        self.actions = QWidget()
+        bar = QHBoxLayout(self.actions)
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.addStretch(1)
+        self.look_btn = QPushButton("Look inside these files  (Ctrl+F)", objectName="action")
+        self.look_btn.clicked.connect(self.look_inside)
+        self.hand_btn = QPushButton(objectName="action")
+        self.hand_btn.clicked.connect(self.read_handwriting)
+        for b in (self.hand_btn, self.look_btn):
+            b.setCursor(Qt.PointingHandCursor)
+            bar.addWidget(b)
+        self.actions.hide()
+        box.addLayout(row)
+        for w in (self.info, self.actions, self.list, self.footer):
             box.addWidget(w)
         for label in (self.info, self.footer):                    # a press there reaches the window: drag
             label.setAttribute(Qt.WA_TransparentForMouseEvents)
@@ -365,6 +476,7 @@ class SearchWindow(QWidget):
         # Queued: an answer is handled after ask() has returned and recorded which request it is.
         engine.replied.connect(self._show_reply, Qt.QueuedConnection)
         engine.status.connect(self._set_base, Qt.QueuedConnection)
+        engine.progress.connect(self._reading, Qt.QueuedConnection)
         self.winId()                                              # a real window handle for the hotkey
         self._round_corners()
 
@@ -476,7 +588,7 @@ class SearchWindow(QWidget):
         super().changeEvent(event)
 
     def _hide_if_inactive(self) -> None:
-        if not self.isActiveWindow() and not QApplication.activePopupWidget():
+        if not self._dialog and not self.isActiveWindow() and not QApplication.activePopupWidget():
             self.hide()
 
     # -- keys ----------------------------------------------------------------------
@@ -485,7 +597,24 @@ class SearchWindow(QWidget):
             return False
         key, mods = event.key(), event.modifiers()
         if key == Qt.Key_Escape:
-            self.hide()
+            if self.listener.busy:
+                self.listener.cancel()
+            elif self._pending is not None and self._pending_scope not in (None, "back"):
+                self.engine.cancel()                              # stop reading files
+            elif self.scopes:
+                self.pop_scope()
+            else:
+                self.hide()
+            return True
+        if key == Qt.Key_F and mods & Qt.ControlModifier:
+            self.look_inside()
+            return True
+        if key == Qt.Key_O and mods & Qt.ControlModifier:
+            self.choose_folder()
+            return True
+        if (obj is self.input and key == Qt.Key_Backspace and not self.input.text() and self.scopes
+                and not self.input.hasSelectedText()):
+            self.pop_scope()
             return True
         if key == Qt.Key_M and mods & Qt.ControlModifier:
             self.listen()
@@ -527,9 +656,24 @@ class SearchWindow(QWidget):
 
     def search(self, text: str) -> None:
         self._last_text = text
-        self.set_status("Searching...")
         self._hide_after = False
-        self._pending = self.engine.ask(text)
+        top = self.scopes[-1] if self.scopes else None
+        if text.lower().strip(" .!") in ("back", "go back", "undo") and self.scopes:
+            self.pop_scope()
+            return
+        if top and top["kind"] in ("inside", "files") and not _COMMAND_RE.fullmatch(text.strip(" .!?")):
+            from .session import inside_phrase
+
+            phrase = inside_phrase(text) or text
+            self.set_status(f"Looking inside for '{phrase}'...  (Esc to stop)")
+            self._pending_scope = top
+            paths = top["value"] if top["kind"] == "files" else None
+            self._pending = self.engine.inside(phrase, paths, again=top["done"])
+            return
+        self.set_status("Searching...")
+        self._pending_scope = None
+        folder = next((sc["value"] for sc in reversed(self.scopes) if sc["kind"] == "folder"), None)
+        self._pending = self.engine.ask(text, folder=folder)
 
     def selected(self) -> int | None:
         item = self.list.currentItem()
@@ -539,6 +683,7 @@ class SearchWindow(QWidget):
         n = self.selected()
         if not n:
             return
+        self._pending_scope = None
         command = {"open": f"open {n}", "reveal": f"show {n} in folder", "similar": f"similar to {n}"}[action]
         self._hide_after = action in ("open", "reveal")
         if action == "similar":
@@ -560,8 +705,11 @@ class SearchWindow(QWidget):
 
     # -- showing answers --------------------------------------------------------------
     def set_status(self, text: str) -> None:
-        self.footer.setText(f"{html.escape(text)} &nbsp;·&nbsp; Enter open &nbsp;·&nbsp; Ctrl+Enter show in folder"
-                            f" &nbsp;·&nbsp; Ctrl+S similar &nbsp;·&nbsp; Ctrl+M speak &nbsp;·&nbsp; Esc close")
+        keys = ["Enter open", "Ctrl+Enter show in folder", "Ctrl+S similar"]
+        can_look = hasattr(self, "look_btn") and not self.look_btn.isHidden()
+        keys += ["Ctrl+F look inside"] if can_look else ["Ctrl+O folder"]
+        keys += ["Ctrl+M speak", "Esc back" if self.scopes else "Esc close"]
+        self.footer.setText(" &nbsp;·&nbsp; ".join([html.escape(text)] + keys))
 
     # -- speaking ---------------------------------------------------------------------
     def listen(self) -> None:
@@ -608,14 +756,28 @@ class SearchWindow(QWidget):
     def _show_reply(self, request: int, reply) -> None:
         if request != self._pending:                              # an older search finished late
             return
+        self._pending = None
+        scope, self._pending_scope = self._pending_scope, None
         self.set_status(self._base)
         if isinstance(reply, Exception):
             self._message(f"Something went wrong: {reply}")
             return
+        if reply.kind == "inside":
+            if isinstance(scope, dict) and scope in self.scopes:
+                scope["done"] = True                              # the answer to this tag
+            elif scope != "back":                                 # "the one that mentions ..." typed: a new tag
+                self.scopes.append({"kind": "inside", "value": None, "label": "", "done": True})
+            top = self.scopes[-1]
+            if top["kind"] == "inside":
+                top["label"] = f"Inside {reply.inside.looked} file{'s' if reply.inside.looked != 1 else ''}"
+            self._render_scopes()
+        self._shown = reply.kind if reply.kind != "message" else self._shown
         if reply.kind == "results":
             self._results(reply)
         elif reply.kind == "similar":
             self._similar(reply)
+        elif reply.kind == "inside":
+            self._inside(reply)
         elif reply.kind == "message":
             if self._hide_after and not reply.text.startswith(("File no longer", "Could not", "There is no")):
                 self.hide()
@@ -626,6 +788,8 @@ class SearchWindow(QWidget):
     def _message(self, text: str) -> None:
         self.list.clear()
         self.list.hide()
+        self._shown = None
+        self._update_actions()
         self.info.setText(f"<pre style='font-family: Consolas, monospace; font-size: 12px;'>{html.escape(text)}</pre>")
         self.info.show()
         self._fit()
@@ -689,7 +853,7 @@ class SearchWindow(QWidget):
 
     ROW_TEXT_PX = 690
 
-    def _add(self, n: int, r, meta: str, snippet: str, extra: list[str]) -> None:
+    def _add(self, n: int, r, meta: str, snippet: str, extra: list[str], snippet_html: str = "") -> None:
         c = self.colors
         folder = self._elide(pretty(str(Path(r.path).parent)), mode=Qt.ElideMiddle)
         body = (f"<div style='color:{c['text']}; font-size: 14px;'><b>{html.escape(r.name)}</b>"
@@ -698,26 +862,222 @@ class SearchWindow(QWidget):
         if snippet:
             snippet = self._elide(snippet, italic=True)
             body += f"<div style='color:{c['dim']}; font-size: 12px;'><i>{html.escape(snippet)}</i></div>"
+        if snippet_html:                                          # found words in bold; may take two lines
+            bold = f"<b style='color:{c['accent']}'>"
+            body += f"<div style='color:{c['text']}; font-size: 12px;'>{snippet_html.replace('<b>', bold)}</div>"
         if extra:
             body += f"<div style='color:{c['accent']}; font-size: 11px;'>{html.escape(' · '.join(extra))}</div>"
         label = QLabel(body)
         label.setTextFormat(Qt.RichText)
         label.setContentsMargins(8, 5, 8, 5)
         label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        if snippet_html:
+            label.setWordWrap(True)
+            label.setFixedWidth(self.ROW_TEXT_PX + 30)
         item = QListWidgetItem()
         item.setData(Qt.UserRole, n)
         item.setData(Qt.UserRole + 1, r.path)
         item.setToolTip(r.path)
-        item.setSizeHint(label.sizeHint())
+        width = self.ROW_TEXT_PX + 30
+        item.setSizeHint(QSize(width, label.heightForWidth(width)) if snippet_html else label.sizeHint())
         self.list.addItem(item)
         self.list.setItemWidget(item, label)
 
+    def _inside(self, reply) -> None:
+        out, items = reply.inside, reply.items or []
+        self.list.clear()
+        took = f"{out.seconds:.1f} s" + (f", {out.read} read now" if out.read else "")
+        lines = [f"Looked inside {out.looked} file{'s' if out.looked != 1 else ''} for "
+                 f"<b>{html.escape(out.phrase)}</b> ({took})"]
+        if not out.hits:
+            lines.append("<b>No page mentions it.</b>" + (" Some pages are handwritten and not read yet."
+                                                          if out.handwriting else ""))
+        elif out.meaning_only:
+            lines.append("No page has those words. <b>Closest in meaning:</b>")
+        if out.skipped:
+            why = "; ".join(f"{html.escape(Path(p).name)}: {html.escape(w)}" for p, w in out.skipped[:3])
+            lines.append(f"Skipped {len(out.skipped)}: {why}" + (" ..." if len(out.skipped) > 3 else ""))
+        self.info.setText("<br>".join(lines))
+        self.info.show()
+        for n, (hit, r) in enumerate(zip(out.hits, items), start=1):
+            more = f" · {hit.pages} pages match" if hit.pages > 1 else ""
+            self._add(n, r, f"{hit.page} · {KINDS[hit.kind]}{more}", "", [], snippet_html=hit.snippet)
+        self._handwriting_files = len(out.handwriting)
+        self._select_first()
+
+    def _update_actions(self) -> None:
+        has_files = self._shown in ("results", "similar", "inside") and any(
+            self.list.item(i).data(Qt.UserRole) for i in range(self.list.count()))
+        self.look_btn.setVisible(has_files)
+        hand = self._shown == "inside" and self._handwriting_files > 0
+        self.hand_btn.setVisible(hand)
+        if hand:
+            n = self._handwriting_files
+            self.hand_btn.setText(f"Also read handwriting in {n} file{'s' if n != 1 else ''} (slow)")
+        self.actions.setVisible(has_files or hand)
+        if hasattr(self, "_base") and self._pending is None:
+            self.set_status(self._base)
+
     def _select_first(self) -> None:
         self.list.setVisible(self.list.count() > 0)
+        self._update_actions()
         for i in range(self.list.count()):
             if self.list.item(i).data(Qt.UserRole):
                 self.list.setCurrentRow(i)
                 break
+
+    # -- where to look: tags, the + button, dropping files -----------------------------------
+    def _render_scopes(self) -> None:
+        while self.tags.count():
+            w = self.tags.takeAt(0).widget()
+            if w:
+                w.hide()                                          # gone now, not at the next event loop
+                w.setParent(None)
+                w.deleteLater()
+        for sc in self.scopes:
+            label = sc["label"] or {"inside": "Inside these files", "files": "Files"}.get(sc["kind"], "Folder")
+            tag = QPushButton(f"{label}  ✕", objectName="scope")
+            tag.setCursor(Qt.PointingHandCursor)
+            tag.setToolTip(sc["value"] if sc["kind"] == "folder" else
+                           "\n".join(sc["value"][:10]) if sc["kind"] == "files" else
+                           "Looking inside the files found before. Click (or Esc) to go back.")
+            tag.clicked.connect(lambda _=False, sc=sc: self.pop_scope(sc))
+            self.tags.addWidget(tag)
+        top = self.scopes[-1] if self.scopes else None
+        hints = {"folder": f"Search in {top['label']}..." if top else "",
+                 "files": "Words to find inside these files, e.g. ER diagram",
+                 "inside": "Words to find inside these files, e.g. ER diagram"}
+        self.input.setPlaceholderText(hints[top["kind"]] if top else
+                                      "Ask for a file, e.g. last lab manual I saved in nov")
+        self._update_actions()
+
+    def _clear_answer(self) -> None:
+        self.list.clear()
+        self.list.hide()
+        self.info.hide()
+        self._shown = None
+        self._update_actions()
+        self._fit()
+
+    def push_scope(self, kind: str, value, label: str) -> None:
+        self.scopes.append({"kind": kind, "value": value, "label": label, "done": False})
+        self.input.clear()
+        self._render_scopes()
+        self.input.setFocus()
+
+    def pop_scope(self, which: dict | None = None) -> None:
+        """Remove the last tag (or `which` and the ones after it), going back a step each time."""
+        if not self.scopes:
+            return
+        stop = self.scopes.index(which) if which in self.scopes else len(self.scopes) - 1
+        undo = 0
+        while len(self.scopes) > stop:
+            sc = self.scopes.pop()
+            undo += sc["kind"] in ("inside", "files") and sc["done"]
+        for _ in range(undo):                                     # the session steps back as often
+            self._pending_scope = "back"
+            self._pending = self.engine.back()
+        self._render_scopes()
+        self.input.setFocus()
+
+    def look_inside(self) -> None:
+        """Ctrl+F / the Look inside button: the next words are looked for inside the files on show."""
+        if not any(self.list.item(i).data(Qt.UserRole) for i in range(self.list.count())):
+            self.set_status("Search for something first, then look inside what it found (Ctrl+F)")
+            return
+        self.push_scope("inside", None, "Inside these files")
+
+    def read_handwriting(self) -> None:
+        self.set_status("Reading handwriting with the local vision model (about 20 s a page; Esc to stop)...")
+        self._pending_scope = self.scopes[-1] if self.scopes else "back"
+        self._pending = self.engine.with_handwriting()
+
+    def _reading(self, text: str) -> None:
+        if self._pending is not None:
+            self.set_status(f"{text}  (Esc to stop)")
+
+    def recent_folders(self) -> list[str]:
+        raw = self.settings.value("scope/recent", [])
+        folders = [raw] if isinstance(raw, str) else list(raw or [])
+        return [f for f in folders if f and os.path.isdir(f)]
+
+    def _fill_plus_menu(self) -> None:
+        menu = self.plus_menu
+        menu.clear()
+        menu.addAction("Search in a folder...\tCtrl+O", self.choose_folder)
+        menu.addAction("Look inside files...", self.choose_files)
+        recent = self.recent_folders()
+        if recent:
+            menu.addSeparator()
+            for folder in recent[:5]:
+                menu.addAction(pretty(folder), lambda f=folder: self.set_folder(f))
+        menu.addSeparator()
+        menu.addAction("Add folders to deskfind...", self.add_folders.emit)
+
+    def _dialog_open(self, run):
+        self._dialog = True
+        try:
+            return run()
+        finally:
+            self._dialog = False
+            self.summon_keep()
+
+    def summon_keep(self) -> None:
+        """Back in front after a dialog, without moving or clearing anything."""
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.input.setFocus()
+
+    def choose_folder(self) -> None:
+        start = (self.recent_folders() or [str(Path.home())])[0]
+        folder = self._dialog_open(lambda: QFileDialog.getExistingDirectory(self, "Search in a folder", start))
+        if folder:
+            self.set_folder(folder)
+
+    def choose_files(self) -> None:
+        start = (self.recent_folders() or [str(Path.home())])[0]
+        files, _ = self._dialog_open(lambda: QFileDialog.getOpenFileNames(self, "Look inside files", start))
+        if files:
+            self.set_files(files)
+
+    def set_folder(self, folder: str) -> None:
+        folder = str(Path(folder).resolve())
+        recent = [folder] + [f for f in self.recent_folders() if f.lower() != folder.lower()]
+        self.settings.setValue("scope/recent", recent[:5])
+        self.settings.sync()
+        self.scopes = []                                          # a new place: start over
+        self._clear_answer()
+        name = Path(folder).name or folder
+        self.push_scope("folder", folder, name)
+        if not folder_indexed(self.engine.db_path, folder):
+            self.set_status(f"Reading {name} first (it stays in deskfind); you can search as it goes")
+            self.index_folder.emit(folder)
+
+    def set_files(self, files: list[str]) -> None:
+        files = [str(Path(f).resolve()) for f in files]
+        label = Path(files[0]).name if len(files) == 1 else f"{len(files)} files"
+        if len(label) > 28:
+            label = label[:25] + "..."
+        self.scopes = []
+        self._clear_answer()
+        self.push_scope("files", files, label)
+        self.set_status("Type the words to find inside, then Enter")
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls() and any(u.isLocalFile() for u in event.mimeData().urls()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        folders = [p for p in paths if os.path.isdir(p)]
+        if len(paths) == 1 and folders:
+            self.set_folder(folders[0])                            # one folder: search in it
+        else:                                                     # files (and folders' files): look inside
+            files = [p for p in paths if os.path.isfile(p)] + [f for d in folders for f in files_in(d)]
+            if files:
+                self.set_files(files)
+        event.acceptProposedAction()
 
     def _fit(self) -> None:
         rows = sum(self.list.sizeHintForRow(i) if self.list.itemWidget(self.list.item(i)) is None
@@ -902,6 +1262,9 @@ class TrayApp(QObject):
         self.engine = Engine(self.db_path)
         self.listener = Listener(self._setting("voice_language") or "en")
         self.window = SearchWindow(self.engine, listener=self.listener)
+        self.window.add_folders.connect(lambda: self.setup(first_run=False))
+        self.window.index_folder.connect(self._read_folder)
+        self._queued: list[str] = []
         self.watcher = None
         self.tray = QSystemTrayIcon(make_icon(), self.app)
         self.hotkey = self._claim_hotkey(hotkey)
@@ -1025,6 +1388,13 @@ class TrayApp(QObject):
             self.autostart.setChecked(dialog.start_at_login.isChecked())
         self.index(dialog.index_args())
 
+    def _read_folder(self, folder: str) -> None:
+        """A folder chosen in the search box that is not indexed yet: read it, and keep it."""
+        if self.job:
+            self._queued.append(folder)
+            return
+        self.index([folder])
+
     def index(self, args: list[str]) -> None:
         self.job = IndexJob(self.db_path, args)
         self.job.progress.connect(self._indexing)
@@ -1054,6 +1424,10 @@ class TrayApp(QObject):
         total = db.execute("SELECT COUNT(*) FROM files").fetchone()[0]
         db.close()
         self.window._set_base(f"{total:,} files indexed")
+        if self._queued:
+            folders, self._queued = list(dict.fromkeys(self._queued)), []
+            self.index(folders)
+            return
         self.tray.showMessage("deskfind is ready", f"{total:,} files can be searched. Press "
                               f"{hotkey_label(self.hotkey) if self.hotkey else 'the tray icon'} to search.")
         self._watch()

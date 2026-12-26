@@ -34,6 +34,7 @@ class ParsedQuery:
     folder_phrase: str = ""     # "dbms lab" from "in my dbms lab folder"
     folder_ids: set[int] | None = None   # filled in by the searcher
     folder_label: str = ""
+    scope_folder: str = ""      # a folder chosen in the search box (+), or `ask --in`
     exts: set[str] | None = None
     type_label: str = ""
     limit: int = 5
